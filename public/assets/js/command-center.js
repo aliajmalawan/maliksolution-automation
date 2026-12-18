@@ -247,7 +247,7 @@
     if (!activity) return;
     last = list;
     activity.innerHTML = list.length ? list.map(row).join('')
-      : '<li class="ai-command-empty" data-command-empty><i class="fa-regular fa-paper-plane" aria-hidden="true"></i><span>No tasks submitted yet.</span></li>';
+      : '<li class="ai-command-empty" data-command-empty><i class="fa-regular fa-paper-plane" aria-hidden="true"></i><b>No tasks yet</b><span>Tasks you send appear here with their live status.</span></li>';
   };
   const call = async (path, opts) => App.api(path, opts);
   const hydrate = async () => {
@@ -289,7 +289,7 @@
       e.preventDefault(); discardVoice(); start();
     } else if (e.target.closest('[data-command-act]')) {
       e.preventDefault(); const b = e.target.closest('[data-command-act]'); b.disabled = true; act(b.dataset.commandAct, Number(b.dataset.id));
-    } else if (e.target.closest('[data-command-draft]')) {
+    } else if (e.target.closest('button[data-command-draft]')) { // button only: <body data-command-draft> is a state flag, and closest() would match it for every click (Send would save a draft)
       e.preventDefault(); state.asDraft = true; document.getElementById("aiCommandForm")?.requestSubmit();
     } else if (e.target.closest('[data-command-clear]')) {
       e.preventDefault();

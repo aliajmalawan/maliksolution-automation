@@ -15,12 +15,21 @@ $depts = array_values(array_unique(array_filter(array_map(fn($a) => $a['departme
     <?php elseif (!$cfg['ok']): ?><span class="ai-command-ready-status is-warn" title="<?= e($cfg['reason']) ?>"><i class="fa-solid fa-plug-circle-xmark" aria-hidden="true"></i> Tasks queue; n8n not connected</span>
     <?php else: ?><span class="ai-command-ready-status"><i class="fa-solid fa-link" aria-hidden="true"></i> n8n webhook configured</span><?php endif; ?>
   </header>
+  <?php if ($ready && !$cfg['ok']): ?>
+  <div class="ai-command-banner is-warn" role="status">
+    <i class="fa-solid fa-plug-circle-xmark" aria-hidden="true"></i>
+    <div><b>n8n is not connected yet</b><p><?= preg_replace('/\b(N8N_[A-Z_]+)\b/', '<code>$1</code>', e($cfg['reason'])) ?> Tasks wait safely in the queue and are sent automatically once it is connected.</p></div>
+  </div>
+  <?php endif; ?>
   <div class="ai-command-work">
     <?php if ($manage): ?>
     <form class="ai-command-composer" id="aiCommandForm" novalidate>
       <div class="ai-command-composer-head">
-        <div><span><i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> New task</span><p>Write it or record a voice instruction. It is saved, queued and sent to n8n; it shows Completed only when n8n returns a verified result.</p></div>
-        <?php if ($ready && !$cfg['ok']): ?><span class="ai-command-ready is-warn"><i class="fa-solid fa-circle-info" aria-hidden="true"></i> <?= e($cfg['reason']) ?> Tasks wait in the queue.</span><?php endif; ?>
+        <span class="ai-command-composer-ic" aria-hidden="true"><i class="fa-solid fa-wand-magic-sparkles"></i></span>
+        <div>
+          <h3>New task</h3>
+          <p>Write or dictate an instruction. It is saved, queued and sent to n8n, and shows <b>Completed</b> only after n8n returns a verified result.</p>
+        </div>
       </div>
       <label for="aiCommandInstruction" class="ai-command-label">Task instruction <span class="text-muted">· or the transcript of your voice, which you can edit before sending</span></label>
       <div class="ai-command-input-wrap">
@@ -51,11 +60,13 @@ $depts = array_values(array_unique(array_filter(array_map(fn($a) => $a['departme
         </select>
         <span class="ai-command-langwrap" data-command-lang-wrap hidden><label for="aiCommandLang">Speech language</label>
           <select id="aiCommandLang" class="form-select form-select-sm" data-command-lang aria-label="Speech recognition language"><option value="en-US">English (US)</option><option value="en-GB">English (UK)</option><option value="en-IN">English (India)</option><option value="ur-PK">Urdu (Pakistan)</option><option value="hi-IN">Hindi</option><option value="ar-SA">Arabic</option></select></span>
-        <button type="button" class="btn btn-sm btn-outline-secondary" data-command-draft title="Save without sending"><i class="fa-regular fa-floppy-disk" aria-hidden="true"></i> Save draft</button>
       </div>
       <div class="ai-command-footer">
         <div class="ai-command-hint"><span data-command-count>0 / 3000</span><span data-command-status role="status" aria-live="polite">Text or voice can be submitted.</span></div>
-        <button type="submit" class="btn btn-primary" id="aiCommandSend" data-command-send><i class="fa-solid fa-paper-plane" aria-hidden="true"></i> Send Task</button>
+        <div class="ai-command-actions">
+          <button type="button" class="btn btn-outline-secondary" data-command-draft title="Save without sending"><i class="fa-regular fa-floppy-disk" aria-hidden="true"></i> Save draft</button>
+          <button type="submit" class="btn btn-primary" id="aiCommandSend" data-command-send><i class="fa-solid fa-paper-plane" aria-hidden="true"></i> Send Task</button>
+        </div>
       </div>
     </form>
     <?php else: ?>
@@ -64,7 +75,7 @@ $depts = array_values(array_unique(array_filter(array_map(fn($a) => $a['departme
     <section class="ai-command-activity" aria-labelledby="aiCommandActivityTitle">
       <header><div><span>Recent task activity</span><h3 id="aiCommandActivityTitle">Your latest submissions</h3></div><a href="<?= url($ready ? '/ai-employees/command-tasks' : '/ai-employees/tasks') ?>">View task board <i class="fa-solid fa-arrow-right" aria-hidden="true"></i></a></header>
       <ol data-command-activity data-command-url="<?= url('/ai-employees/commands') ?>" data-command-agents="<?= e(json_encode(array_map(fn($a) => ['id' => (int)$a['id'], 'name' => $a['name'], 'department' => $a['department']], $pool))) ?>">
-        <li class="ai-command-empty" data-command-empty><i class="fa-regular fa-paper-plane" aria-hidden="true"></i><span>No tasks submitted yet.</span></li>
+        <li class="ai-command-empty" data-command-empty><i class="fa-regular fa-paper-plane" aria-hidden="true"></i><b>No tasks yet</b><span>Tasks you send appear here with their live status.</span></li>
       </ol>
     </section>
   </div>
