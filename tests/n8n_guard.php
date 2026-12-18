@@ -1,6 +1,6 @@
 <?php
 /**
- * Protected-file guards for the release tree. All comparisons are against the release base (the merge-base with main), so they stay meaningful
+ * Protected-file guards for the release tree. All comparisons are against the release base (the pre-release commit 8506d95 of main), so they stay meaningful
  * after the work is committed (git status alone is empty once everything is committed).
  *
  *  - N8nService.php: the owner approved ONE additive change (rules_ai mode). Accepted only while every REMOVED line is one of the six lines
@@ -12,6 +12,10 @@
  */
 function release_base(string $root): string
 {
+    // Fixed pre-release baseline: main before the AI Employees + Customer Support release (8506d95). A merge-base with main would equal HEAD
+    // once the release is merged into main, and every guard would then compare the tree with itself.
+    $fixed = '8506d9552ae369d4d84bd2751199e6032720c554';
+    if (trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' cat-file -t ' . $fixed . ' 2>NUL')) === 'commit') return $fixed;
     $b = trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' merge-base HEAD main 2>NUL'));
     return $b !== '' ? $b : 'HEAD';
 }
