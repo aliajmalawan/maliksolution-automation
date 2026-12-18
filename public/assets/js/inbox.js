@@ -133,6 +133,7 @@
     const closed = c.status === 'closed';
     $('followBtn').classList.toggle('d-none', closed || !CAP.reply); $('followBtn').classList.toggle('active', !!c.follow_up); $('followBtn').title = c.follow_up ? 'Flagged for follow-up' + (c.follow_up_reason ? ' — ' + c.follow_up_reason + '. Click to clear.' : '. Click to clear.') : 'Mark for follow-up';
     $('followTxt').textContent = c.follow_up ? 'Clear follow-up' : 'Follow-up';
+    $('claimBtn').classList.toggle('d-none', !!c.agent_id || closed || !CAP.reply);   // an unowned, open chat can be taken with one click
     $('resolveBtn').classList.toggle('d-none', closed || !CAP.resolve); $('reopenBtn').classList.toggle('d-none', !closed || !CAP.resolve);
     $('moreWrap').classList.toggle('d-none', ['transferBtn', 'followBtn', 'clearChatBtn'].every(i => $(i).classList.contains('d-none'))); // nothing left to offer
     if ($('assignSel').options.length) $('assignSel').value = c.agent_id ?? '';
@@ -160,10 +161,13 @@
       : 'Reply window closed — send a template, or add an internal note';
   }
 
+  // " — online · 3 open": availability and workload next to a name (the server decides who may be picked; this is only information)
+  const agentTag = a => a.presence ? ` — ${a.presence}${a.open_chats != null ? ' · ' + a.open_chats + ' open' : ''}` : '';
+
   async function loadAgents() {
     const r = await api('/api/agents?channel_id=' + st.conv.channel_id);
     $('assignSel').innerHTML = '<option value="">Unassigned</option>' +
-      r.items.map(a => `<option value="${a.id}">${esc(a.name)}${a.id === ME ? ' (me)' : ''}</option>`).join('');
+      r.items.map(a => `<option value="${a.id}">${esc(a.name)}${a.id === ME ? ' (me)' : ''}${agentTag(a)}</option>`).join('');
     $('assignSel').value = st.conv.agent_id ?? '';
     $('teamSel').innerHTML = '<option value="">No team</option>' + r.teams.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('');
     $('teamSel').value = st.conv.team_id ?? '';
@@ -371,6 +375,32 @@
     catch (err) { toast(err.message); }
   });
   $('resolveBtn').addEventListener('click', () => setStatus('closed'));
+  $('claimBtn').addEventListener('click', async () => {
+    $('claimBtn').disabled = true;
+    try { await api('/api/claim', { method: 'POST', json: { conversation_id: st.convId } }); toast('You now own this conversation', 'success'); await pollThread(); loadList(); }
+    catch (e) { toast(e.message); pollThread(); loadList(); }   // 409: someone else was faster — the thread refresh shows the new owner
+    finally { $('claimBtn').disabled = false; }
+  });
+  // ---------- assignment history / workload ----------
+  const infoModal = new bootstrap.Modal($('infoModal'));
+  const when = iso => new Date(iso).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+  $('historyBtn').addEventListener('click', async () => {
+    $('infoTitle').textContent = 'Assignment history'; $('infoBody').innerHTML = '<div class="text-muted small">Loading…</div>'; infoModal.show();
+    try {
+      const r = await api('/api/assignments?conversation_id=' + st.convId);
+      $('infoBody').innerHTML = r.items.length ? '<ul class="list-unstyled mb-0">' + r.items.map(h => `<li class="mb-2"><b>${h.agent ? esc(h.agent) : 'Nobody'}</b> <span class="text-muted small">${h.action === 'unassigned' ? 'unassigned by' : h.action === 'took' ? 'took the chat' : 'assigned by'} ${h.action === 'took' ? '' : esc(h.by)} · ${esc(when(h.at))}</span></li>`).join('') + '</ul>' : '<div class="text-muted">This conversation has never been assigned.</div>';
+    } catch (e) { $('infoBody').innerHTML = '<div class="text-danger">' + esc(e.message) + '</div>'; }
+  });
+  $('workloadBtn').classList.toggle('d-none', !CAP.assign);   // same permission as the Agent / Transfer controls
+  $('workloadBtn').addEventListener('click', async () => {
+    $('infoTitle').textContent = 'Team workload'; $('infoBody').innerHTML = '<div class="text-muted small">Loading…</div>'; infoModal.show();
+    try {
+      const r = await api('/api/workload' + (st.conv ? '?channel_id=' + st.conv.channel_id : ''));
+      $('infoBody').innerHTML = `<p class="mb-2"><b>${r.queue.unassigned}</b> unassigned open chat(s)${r.queue.oldest_waiting_at ? ' · oldest customer message ' + esc(when(r.queue.oldest_waiting_at)) : ''}</p>`
+        + '<table class="table table-sm mb-0"><thead><tr><th>Agent</th><th>Status</th><th class="text-end">Open</th><th class="text-end">Unread</th></tr></thead><tbody>'
+        + r.agents.map(a => `<tr><td>${esc(a.name)}</td><td class="text-capitalize">${esc(a.presence)}</td><td class="text-end">${a.open_chats}</td><td class="text-end">${a.unread_chats}</td></tr>`).join('') + '</tbody></table>';
+    } catch (e) { $('infoBody').innerHTML = '<div class="text-danger">' + esc(e.message) + '</div>'; }
+  });
   $('reopenBtn').addEventListener('click', () => setStatus('open'));
   $('clearChatBtn').addEventListener('click', async () => {
     if (!st.convId || !st.conv || !CAP.delete) return;
@@ -399,7 +429,7 @@
     try {
       const r = await api('/api/agents?channel_id=' + st.conv.channel_id);
       const others = r.items.filter(a => a.id !== st.conv.agent_id);
-      $('transferAgent').innerHTML = others.length ? others.map(a => `<option value="${a.id}">${esc(a.name)}${a.id === ME ? ' (me)' : ''}</option>`).join('') : '<option value="">No other agent can access this number</option>';
+      $('transferAgent').innerHTML = others.length ? others.map(a => `<option value="${a.id}">${esc(a.name)}${a.id === ME ? ' (me)' : ''}${agentTag(a)}</option>`).join('') : '<option value="">No other agent can access this number</option>';
       $('transferGo').disabled = !others.length; $('transferNote').value = ''; transferModal.show();
     } catch (e) { toast(e.message); }
   });

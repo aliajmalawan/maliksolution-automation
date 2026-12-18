@@ -146,11 +146,15 @@ final class LeadAutomationService
     }
 
     /** A person takes the lead over from the contact page: stop the schedule, keep the AI out of the chat, assign it. @return ?int conversation id */
-    public static function handover(int $contactId, int $userId): ?int
+    /** @param ?int $conversationId the conversation to take over (the caller has already checked the user may see it); null = the contact's newest, as before */
+    public static function handover(int $contactId, int $userId, ?int $conversationId = null): ?int
     {
         self::cancelScheduled($contactId, 'handover');
-        $st = db()->prepare('SELECT id FROM conversations WHERE contact_id=? ORDER BY COALESCE(last_message_at, created_at) DESC LIMIT 1'); $st->execute([$contactId]);
-        $conv = (int)$st->fetchColumn();
+        if ($conversationId !== null) $conv = $conversationId;
+        else {
+            $st = db()->prepare('SELECT id FROM conversations WHERE contact_id=? ORDER BY COALESCE(last_message_at, created_at) DESC LIMIT 1'); $st->execute([$contactId]);
+            $conv = (int)$st->fetchColumn();
+        }
         if ($conv < 1) return null;
         N8nService::pauseAi($conv, 'handover');
         ConversationService::assign($conv, $userId, $userId, false);

@@ -76,12 +76,15 @@ view('layout/header', compact('title', 'active', 'fullHeight'));
           </div>
           <div class="ch-actions">
             <button class="btn btn-sm btn-outline-primary d-none" id="aiBtn"><i class="fa-solid fa-robot"></i> <span id="aiTxt"></span></button>
+            <button class="btn btn-sm btn-primary d-none" id="claimBtn" title="Nobody owns this chat yet — take it"><i class="fa-solid fa-hand"></i> <span class="d-none d-md-inline">Take chat</span></button>
             <button class="btn btn-sm btn-success" id="resolveBtn" title="Mark resolved"><i class="fa-solid fa-circle-check"></i> <span class="d-none d-md-inline">Resolve</span></button>
             <button class="btn btn-sm btn-outline-success d-none" id="reopenBtn" title="Reopen conversation"><i class="fa-solid fa-rotate-left"></i> <span class="d-none d-md-inline">Reopen</span></button>
             <div class="dropdown" id="moreWrap">
               <button class="btn btn-sm btn-light ch-more" data-bs-toggle="dropdown" aria-label="More actions" aria-expanded="false" title="More actions"><i class="fa-solid fa-ellipsis-vertical"></i></button>
               <ul class="dropdown-menu dropdown-menu-end">
                 <li><button class="dropdown-item" id="transferBtn" title="Transfer to another agent"><i class="fa-solid fa-right-left"></i> Transfer to agent</button></li>
+                <li><button class="dropdown-item" id="historyBtn" title="Who owned this conversation, and when"><i class="fa-solid fa-clock-rotate-left"></i> Assignment history</button></li>
+                <li><button class="dropdown-item d-none" id="workloadBtn" title="Open chats per agent and the unassigned queue"><i class="fa-solid fa-chart-simple"></i> Team workload</button></li>
                 <li><button class="dropdown-item" id="followBtn" title="Mark for follow-up"><i class="fa-solid fa-flag"></i> <span id="followTxt">Follow-up</span></button></li>
                 <li><button class="dropdown-item text-danger d-none" id="clearChatBtn" title="Clear all messages in this chat (the chat itself stays)"><i class="fa-solid fa-broom"></i> Clear chat</button></li>
               </ul>
@@ -129,6 +132,12 @@ view('layout/header', compact('title', 'active', 'fullHeight'));
     <div><label class="form-label">Note for the next agent <span class="text-muted small">(optional, internal)</span></label><textarea id="transferNote" class="form-control" rows="2" maxlength="1000"></textarea></div>
   </div>
   <div class="modal-footer"><button class="btn btn-light" data-bs-dismiss="modal">Cancel</button><button class="btn btn-success" id="transferGo">Transfer</button></div>
+</div></div></div>
+
+<!-- assignment history + workload modal (filled by inbox.js) -->
+<div class="modal fade" id="infoModal" tabindex="-1"><div class="modal-dialog"><div class="modal-content">
+  <div class="modal-header"><h5 class="modal-title" id="infoTitle"></h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+  <div class="modal-body" id="infoBody"></div>
 </div></div></div>
 
 <!-- template modal -->

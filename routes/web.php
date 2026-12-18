@@ -161,6 +161,9 @@ return [
     ['POST', '/api/start',         [ChatController::class, 'start'],         $perm('conversations.reply')],
     ['POST', '/api/note',          [ChatController::class, 'note'],          $perm('conversations.note')],
     ['POST', '/api/assign',        [ChatController::class, 'assign'],        $perm('conversations.assign')],
+    ['POST', '/api/claim',         [ChatController::class, 'claim'],         $perm('conversations.reply')],      // take an unassigned chat for yourself
+    ['GET',  '/api/assignments',   [ChatController::class, 'assignments'],   $auth],                             // history; conversation scope is checked inside
+    ['GET',  '/api/workload',      [ChatController::class, 'workload'],      $perm('conversations.assign|agents.monitor')],
     ['POST', '/api/status',        [ChatController::class, 'setStatus'],     $perm('conversations.resolve')],
     ['POST', '/api/followup',      [ChatController::class, 'setFollowUp'],   $perm('conversations.reply')],
     ['GET',  '/media',             [ChatController::class, 'media'],         $auth],
