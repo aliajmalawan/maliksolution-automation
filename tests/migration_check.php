@@ -97,6 +97,8 @@ $R->exec("INSERT INTO automation_rules (match_type,keyword,reply,rule_type,prior
 $R->exec("UPDATE csr_knowledge SET topic='billing' WHERE 1=0");
 $R->exec("INSERT INTO handover_events (conversation_id,reason_code,status,open_key,handover_at) VALUES (1,'other','open',1,NOW())");
 $R->exec("INSERT INTO whatsapp_channels (channel_name,phone_number_id,is_active,automation_mode) VALUES ('mig-ra','mig-ra-1',1,'rules_ai')");
+$e036 = $sqlFile($R, '036_nora_ai_agent_down.sql');
+t($e036 === null && (int)$R->query("SELECT COUNT(*) FROM ai_agents WHERE slug='nora-ai-csr'")->fetchColumn() === 0 && (int)$R->query("SELECT COUNT(*) FROM ai_agents WHERE slug='whatsapp-ai'")->fetchColumn() === 1 && (int)$R->query("SELECT COUNT(*) FROM migrations WHERE name='036_nora_ai_agent.php'")->fetchColumn() === 0, '036 rolls back first: only the Nora AI row is removed, other employees stay');
 $e035 = $sqlFile($R, '035_rules_ai_mode_down.sql');
 t($e035 === null && !str_contains($modeType($R), 'rules_ai') && (string)$R->query("SELECT automation_mode FROM whatsapp_channels WHERE channel_name='mig-ra'")->fetchColumn() === 'rules' && (int)$R->query("SELECT COUNT(*) FROM migrations WHERE name='035_rules_ai_mode.php'")->fetchColumn() === 0, '035 rolls back first: rules_ai numbers fall back to rules, nothing else changes');
 $R->exec("DELETE FROM whatsapp_channels WHERE channel_name='mig-ra'");
@@ -121,7 +123,7 @@ $e028 = $sqlFile($R, '028_ai_task_approvals_down.sql'); $e027 = $sqlFile($R, '02
 t($e028 === null && $e027 === null && !$has($R, 'ai_task_approvals') && !$has($R, 'ai_task_requests') && (int)$R->query("SELECT COUNT(*) FROM migrations WHERE name IN ('027_ai_task_commands.php','028_ai_task_approvals.php')")->fetchColumn() === 0, '028 then 027 roll back cleanly and unmark themselves');
 t(!array_diff($deps, array_filter($deps, fn($x) => $has($R, $x))) && (int)$R->query("SELECT COUNT(*) FROM ai_agents")->fetchColumn() > 0 && (int)$R->query("SELECT COUNT(*) FROM ai_departments")->fetchColumn() === 5, 'the original tables, agents and the five original departments are untouched by the rollback');
 $out = $migrate($names['a']);
-t(str_contains($out, 'applied 027_') && str_contains($out, 'applied 028_') && str_contains($out, 'applied 029_') && str_contains($out, 'applied 030_') && str_contains($out, 'applied 031_') && str_contains($out, 'applied 032_') && str_contains($out, 'applied 033_') && str_contains($out, 'applied 034_') && str_contains($out, 'applied 035_'), 'after a rollback the migrations apply again');
+t(str_contains($out, 'applied 027_') && str_contains($out, 'applied 028_') && str_contains($out, 'applied 029_') && str_contains($out, 'applied 030_') && str_contains($out, 'applied 031_') && str_contains($out, 'applied 032_') && str_contains($out, 'applied 033_') && str_contains($out, 'applied 034_') && str_contains($out, 'applied 035_') && str_contains($out, 'applied 036_'), 'after a rollback the migrations apply again');
 
 $drop();
 @unlink("$root/storage/setup.key");

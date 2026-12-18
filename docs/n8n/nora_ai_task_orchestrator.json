@@ -1,0 +1,715 @@
+{
+  "name": "Malik Solution - Nora AI Task Orchestrator",
+  "nodes": [
+    {
+      "name": "Task Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        200
+      ],
+      "webhookId": "awan-ai-tasks-nora",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "awan-ai-tasks-nora",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_YOUR_CREDENTIAL_ID",
+          "name": "Awan Signature (N8N_WEBHOOK_SECRET)"
+        }
+      },
+      "id": "task-webhook"
+    },
+    {
+      "name": "Validate Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// Validates the Command Center event (contract_version 1). Nothing here contacts any system.\nconst ALLOWED_REPORT_HOST = 'inbox.maliksolution.com';   // the secret is only ever sent to this host; change it if the Inbox domain changes\nconst NORA_SLUG = 'nora-ai-csr', NORA_DEPARTMENT = 'Customer Support';\nconst h = $input.item.json.headers || {};\nconst b = $input.item.json.body || {};\nconst bad = (reason) => ({ json: { ok: false, reason } });\nif (b.contract_version !== 1) return bad('unsupported contract_version');\nif (!['ai.task.created', 'ai.task.decision'].includes(b.event_type)) return bad('unsupported event_type');\nconst eventId = String(h['x-awan-event-id'] || b.event_id || '');\nif (!/^[A-Za-z0-9._:-]{8,100}$/.test(eventId)) return bad('missing or invalid event id');\nif (b.event_id && String(b.event_id) !== eventId) return bad('event id mismatch');\nconst t = b.task || {};\nif (!/^[A-Za-z0-9._:-]{1,100}$/.test(String(t.external_id || ''))) return bad('missing or invalid task.external_id');\nconst out = { ok: true, event_id: eventId, event_type: b.event_type, external_id: String(t.external_id),\n  agent_slug: b.agent && b.agent.slug ? String(b.agent.slug) : null, agent_department: b.agent && b.agent.department ? String(b.agent.department) : null,\n  nora: !!(b.agent && b.agent.slug === NORA_SLUG && b.agent.department === NORA_DEPARTMENT),\n  decision: b.decision || null, title: String(t.title || ''), instruction: String(t.instruction || ''), run: t.run || 1 };\nif (b.event_type === 'ai.task.created') {\n  let u; try { u = new URL(String(b.report && b.report.url)); } catch (e) { return bad('missing task report url'); }\n  if (u.protocol !== 'https:' || u.hostname !== ALLOWED_REPORT_HOST || u.username || u.password || !u.pathname.endsWith('/api/n8n/agent-task')) return bad('report url is not the Inbox callback');\n  if (!out.instruction.trim()) return bad('empty instruction');\n  out.report_url = u.toString();\n}\nreturn { json: out };"
+      },
+      "id": "validate-event"
+    },
+    {
+      "name": "Event Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        480,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        }
+      },
+      "id": "event-valid-"
+    },
+    {
+      "name": "Respond 400 Invalid",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ accepted: false, reason: $json.reason }) }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "respond-400-invalid"
+    },
+    {
+      "name": "Deduplicate Event ID",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// De-duplicate on X-Awan-Event-Id (the app resends the SAME id when a delivery is retried). Works in production (active) executions.\nconst s = $getWorkflowStaticData('global');\ns.seen = s.seen || {};\nconst id = $input.item.json.event_id, now = Date.now();\nfor (const k of Object.keys(s.seen)) if (now - s.seen[k] > 7 * 24 * 3600 * 1000) delete s.seen[k];\nconst duplicate = Object.prototype.hasOwnProperty.call(s.seen, id);\nif (!duplicate) s.seen[id] = now;\nreturn { json: { ...$input.item.json, duplicate } };"
+      },
+      "id": "deduplicate-event-id"
+    },
+    {
+      "name": "Duplicate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        960,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c2",
+              "leftValue": "={{ $json.duplicate }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        }
+      },
+      "id": "duplicate-"
+    },
+    {
+      "name": "Respond 200 Duplicate",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1200,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ accepted: true, duplicate: true, event_id: $json.event_id }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respond-200-duplicate"
+    },
+    {
+      "name": "Respond 200 Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1200,
+        200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ accepted: true, event_id: $json.event_id }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respond-200-accepted"
+    },
+    {
+      "name": "Is Task Created?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c3",
+              "leftValue": "={{ $('Validate Event').item.json.event_type }}",
+              "rightValue": "ai.task.created",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ]
+        }
+      },
+      "id": "is-task-created-"
+    },
+    {
+      "name": "Decision Acknowledged",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1680,
+        0
+      ],
+      "parameters": {},
+      "id": "decision-acknowledged"
+    },
+    {
+      "name": "Report Running",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1920,
+        200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Validate Event').item.json.report_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify(Object.assign({ agent: 'nora-ai-csr', external_id: $('Validate Event').item.json.external_id, status: 'running' }, {})) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_YOUR_CREDENTIAL_ID",
+          "name": "Awan Signature (N8N_WEBHOOK_SECRET)"
+        }
+      },
+      "id": "report-running"
+    },
+    {
+      "name": "Validate Nora Agent and Department",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c4",
+              "leftValue": "={{ $('Validate Event').item.json.nora }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        }
+      },
+      "id": "validate-nora-agent-and-department"
+    },
+    {
+      "name": "Approval Check",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2400,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c5",
+              "leftValue": "={{ $('Report Running').item.json.statusCode }}",
+              "rightValue": 200,
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            }
+          ]
+        }
+      },
+      "id": "approval-check"
+    },
+    {
+      "name": "Stop Not Allowed To Run",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2640,
+        0
+      ],
+      "parameters": {},
+      "id": "stop-not-allowed-to-run"
+    },
+    {
+      "name": "Nora AI",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        2640,
+        200
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $('Validate Event').item.json.instruction }}",
+        "options": {
+          "systemMessage": "REPLACE_WITH_THE_APPROVED_NORA_CSR_SYSTEM_PROMPT_COPIED_FROM_THE_MASTER_WORKFLOW (do not describe sending messages to customers: this workflow only returns text to the Command Center)"
+        }
+      },
+      "id": "nora-ai"
+    },
+    {
+      "name": "Nora Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1,
+      "position": [
+        2640,
+        440.00000000000006
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gpt-4o"
+        },
+        "options": {}
+      },
+      "id": "nora-chat-model"
+    },
+    {
+      "name": "Prepare Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2880,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const o = $input.item.json;\nconst text = String(o.output ?? o.text ?? '').trim();\nreturn { json: { output: text.slice(0, 20000) } };"
+      },
+      "id": "prepare-result"
+    },
+    {
+      "name": "Has Output?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        3120,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c6",
+              "leftValue": "={{ $json.output }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ]
+        }
+      },
+      "id": "has-output-"
+    },
+    {
+      "name": "Report Completed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3360,
+        200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Validate Event').item.json.report_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify(Object.assign({ agent: 'nora-ai-csr', external_id: $('Validate Event').item.json.external_id, status: 'completed' }, { output: $('Prepare Result').item.json.output, execution_id: String($execution.id), workflow_id: String($workflow.id) })) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_YOUR_CREDENTIAL_ID",
+          "name": "Awan Signature (N8N_WEBHOOK_SECRET)"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "id": "report-completed"
+    },
+    {
+      "name": "Failure Reason",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2880,
+        480
+      ],
+      "parameters": {
+        "jsCode": "// Short, safe reason (never include credentials or customer data).\nconst j = $input.item.json || {};\nlet reason = 'Nora AI could not complete the task';\nif (j.error && j.error.message) reason = 'Nora AI error: ' + String(j.error.message);\nelse if ($('Validate Event').item.json.nora === false) reason = 'This workflow only runs nora-ai-csr (Customer Support); the task was routed to another employee';\nelse if (j.output === '') reason = 'Nora AI returned an empty result';\nreturn { json: { reason: reason.replace(/(bearer|token|secret|key)\\s*[:=]?\\s*\\S+/ig, '$1 [redacted]').slice(0, 400) } };"
+      },
+      "id": "failure-reason"
+    },
+    {
+      "name": "Report Failed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3360,
+        480
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Validate Event').item.json.report_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify(Object.assign({ agent: 'nora-ai-csr', external_id: $('Validate Event').item.json.external_id, status: 'failed' }, { error: $('Failure Reason').item.json.reason, execution_id: String($execution.id), workflow_id: String($workflow.id) })) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_YOUR_CREDENTIAL_ID",
+          "name": "Awan Signature (N8N_WEBHOOK_SECRET)"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "id": "report-failed"
+    }
+  ],
+  "connections": {
+    "Task Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Event": {
+      "main": [
+        [
+          {
+            "node": "Event Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Event Valid?": {
+      "main": [
+        [
+          {
+            "node": "Deduplicate Event ID",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 400 Invalid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deduplicate Event ID": {
+      "main": [
+        [
+          {
+            "node": "Duplicate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Duplicate?": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 200 Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 200 Accepted": {
+      "main": [
+        [
+          {
+            "node": "Is Task Created?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Task Created?": {
+      "main": [
+        [
+          {
+            "node": "Report Running",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Decision Acknowledged",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report Running": {
+      "main": [
+        [
+          {
+            "node": "Validate Nora Agent and Department",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Nora Agent and Department": {
+      "main": [
+        [
+          {
+            "node": "Approval Check",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Failure Reason",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approval Check": {
+      "main": [
+        [
+          {
+            "node": "Nora AI",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stop Not Allowed To Run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Nora AI",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora AI": {
+      "main": [
+        [
+          {
+            "node": "Prepare Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Failure Reason",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Result": {
+      "main": [
+        [
+          {
+            "node": "Has Output?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Output?": {
+      "main": [
+        [
+          {
+            "node": "Report Completed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Failure Reason",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Failure Reason": {
+      "main": [
+        [
+          {
+            "node": "Report Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "executionTimeout": 300
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
