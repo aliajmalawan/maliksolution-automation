@@ -647,6 +647,7 @@ a.int-card:focus-visible { outline:3px solid rgba(231,164,16,.45); outline-offse
 .int-pill.pill-ok { background:#E6F6EC; color:#17703A; } .int-pill.pill-ok .dot { box-shadow:0 0 0 3px rgba(34,197,94,.2); animation:pulseDot 2.4s ease-in-out infinite; }
 .int-pill.pill-warn { background:var(--gold-l); color:#8A5B00; }
 .int-pill.pill-bad { background:#FDE8E8; color:#B42318; }
+.int-pill.pill-run { background:#DBEAFE; color:#1E40AF; }
 .int-desc { font-size:.84rem; color:#4A5568; margin:.85rem 0 .7rem; line-height:1.5; }
 .int-note { font-size:.78rem; color:#4A5568; background:#F6F8FC; border-radius:10px; padding:.5rem .65rem; margin-bottom:.7rem; }
 .int-note i { color:var(--navy-3); }
@@ -996,7 +997,7 @@ td .wa-icon-btn { width:28px; height:28px; vertical-align:middle; }
 .ai-command-status { display:inline-flex; align-items:center; gap:.28rem; font-size:.64rem; border-radius:999px; padding:.18rem .45rem; white-space:nowrap; }
 .ai-command-status.tone-queued { background:#F1F4FA; color:#5A6678; }
 .ai-command-empty { display:flex !important; justify-content:center; gap:.45rem; padding:1.4rem .5rem !important; color:#8A96AB; font-size:.76rem; text-align:center; }
-.ai-kpis { grid-template-columns:repeat(6,minmax(0,1fr)); }
+.ai-kpis { grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); }
 .ai-kpi span { white-space:nowrap; }
 .ai-kpi em { display:block; font-style:normal; font-size:.7rem; color:#8A96AB; margin-top:.1rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .ep-kpi .ic.blue { background:#E7F0FF; color:#2563EB; }
@@ -1050,7 +1051,17 @@ td .wa-icon-btn { width:28px; height:28px; vertical-align:middle; }
 .ai-bar.is-live span { background-image:linear-gradient(90deg, var(--c,#2563EB), color-mix(in srgb, var(--c,#2563EB) 60%, #fff)), repeating-linear-gradient(45deg, rgba(255,255,255,.25) 0 8px, transparent 8px 16px); background-blend-mode:overlay; background-size:100% 100%, 22px 22px; animation:aiStripe 1s linear infinite; }
 @keyframes aiStripe { to { background-position:0 0, 22px 0; } }
 .ai-bar.slim { height:5px; flex:1; }
-.ai-stats { display:grid; grid-template-columns:repeat(4,1fr); gap:.35rem; margin:0; }
+.ai-stats { display:grid; grid-template-columns:repeat(5,1fr); gap:.35rem; margin:0; }
+.ai-desc { font-size:.78rem; color:#6B7890; margin:.15rem 0 0; line-height:1.3; }
+.ai-ops-why { font-size:.74rem; color:#6B7890; margin:.1rem 0 .4rem; }
+.ai-ops-strip { display:flex; flex-wrap:wrap; align-items:center; gap:.45rem; margin:0 0 1rem; padding:.6rem .8rem; background:#fff; border:1px solid #E7ECF3; border-radius:12px; }
+.ai-ops-title { font-weight:700; font-size:.78rem; color:var(--navy); margin-right:.3rem; text-transform:uppercase; letter-spacing:.05em; }
+.ai-ops-chip { font-size:.8rem; border-radius:999px; padding:.15rem .65rem; background:#F1F5F9; color:#334155; }
+.ai-ops-chip b { font-weight:800; }
+.ai-ops-chip.ops-available { background:#DCFCE7; color:#166534; } .ai-ops-chip.ops-connected { background:#E0F2FE; color:#075985; }
+.ai-ops-chip.ops-busy { background:#DBEAFE; color:#1E40AF; } .ai-ops-chip.ops-error { background:#FEE2E2; color:#991B1B; }
+.ai-ops-chip.is-zero { opacity:.55; }
+.ai-ops-note { flex-basis:100%; color:#7A869C; font-size:.72rem; }
 .ai-stats div { text-align:center; padding:.35rem .2rem; border-radius:10px; }
 .ai-stats dt { font-size:.64rem; font-weight:600; color:#7A869C; text-transform:uppercase; letter-spacing:.04em; white-space:nowrap; }
 .ai-stats dd { margin:0; font-weight:750; color:var(--navy); font-size:1rem; }
@@ -1064,8 +1075,11 @@ td .wa-icon-btn { width:28px; height:28px; vertical-align:middle; }
 .ai-add-ic { width:54px; height:54px; border-radius:16px; background:var(--gold-grad); color:var(--navy); display:inline-flex; align-items:center; justify-content:center; font-size:1.3rem; box-shadow:var(--shadow-sm); }
 .ai-agent-add small { color:var(--muted); max-width:240px; }
 /* board */
-.ai-live-tag { display:inline-flex; align-items:center; gap:.35rem; color:#15803D !important; background:#E6F6EC !important; }
-.ai-live-dot { width:7px; height:7px; border-radius:50%; background:#22C55E; animation:aiPulse 1.8s infinite; }
+.ai-live-dot { width:7px; height:7px; border-radius:50%; background:#94A3B8; flex:none; }
+.ai-live-bar { display:flex; align-items:center; gap:.5rem; font-size:.78rem; color:#64748B; margin-bottom:.6rem; }
+.ai-live-bar.is-live { color:#15803D; } .ai-live-bar.is-live .ai-live-dot { background:#22C55E; animation:aiPulse 1.8s infinite; }
+.ai-live-bar.is-paused { color:#92400E; } .ai-live-bar.is-paused .ai-live-dot { background:#F59E0B; }
+.ai-live-bar.is-stale { color:#B91C1C; font-weight:600; } .ai-live-bar.is-stale .ai-live-dot { background:#DC2626; }
 .ai-board { display:grid; grid-template-columns:repeat(5,minmax(230px,1fr)); gap:.85rem; overflow-x:auto; padding-bottom:.4rem; scroll-snap-type:x proximity; }
 .ai-col { background:#F4F6FA; border:1px solid #E7EBF2; border-radius:16px; display:flex; flex-direction:column; min-height:220px; max-height:560px; scroll-snap-align:start; }
 .ai-col > header { display:flex; align-items:center; gap:.5rem; padding:.75rem .85rem; font-weight:700; font-size:.84rem; color:var(--navy); border-bottom:1px solid #E7EBF2; }
@@ -1146,7 +1160,7 @@ td .wa-icon-btn { width:28px; height:28px; vertical-align:middle; }
 .ai-presets { background:#F8FAFD; border:1px solid #EBEFF6; border-radius:14px; padding:.85rem .9rem; margin-bottom:1.2rem; }
 .ai-preset { border:1px solid #DDE3EE; background:#fff; border-radius:999px; padding:.35rem .8rem; font-size:.8rem; font-weight:600; color:#3B4659; transition:border-color .15s, transform .15s var(--ease); }
 .ai-preset:hover { border-color:var(--gold); transform:translateY(-1px); }
-@media (max-width:1599.98px) { .ai-kpis { grid-template-columns:repeat(3,minmax(0,1fr)); } }
+@media (max-width:1599.98px) { .ai-kpis { grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); } }
 @media (max-width:1199.98px) { .ai-command-grid { grid-template-columns:1fr; } }
 @media (max-width:991.98px) { .ai-command-work { grid-template-columns:1fr; } }
 @media (max-width:767.98px) {

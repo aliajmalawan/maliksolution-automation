@@ -112,7 +112,7 @@ $ago = fn(?string $t) => $t ? fmt_datetime(($t)) : null;
           <?php if (isset($modes[$c['id']]) && $manage): ?>
           <form class="d-flex gap-1 mt-1" method="post" action="<?= url('/channels/automation') ?>"><?= csrf_field() ?><input type="hidden" name="id" value="<?= (int)$c['id'] ?>">
             <select name="mode" class="form-select form-select-sm" style="width:auto" title="Who answers new customer messages on this number" aria-label="Automation mode">
-              <?php foreach (['rules' => 'Rules (built-in)', 'ai' => 'AI (n8n)', 'off' => 'Off'] as $k => $label): ?><option value="<?= $k ?>"<?= $modes[$c['id']] === $k ? ' selected' : '' ?>><?= $label ?></option><?php endforeach; ?>
+              <?php foreach (['rules' => 'Rules (built-in)', 'ai' => 'AI (n8n)', 'off' => 'Off'] + (\App\Services\RulesAssistantService::csrFallbackReady() || $modes[$c['id']] === 'rules_ai' ? ['rules_ai' => 'Rules → CSR Agent'] : []) as $k => $label): ?><option value="<?= $k ?>"<?= $modes[$c['id']] === $k ? ' selected' : '' ?><?= $k === 'rules_ai' ? ' title="Rules first, CSR fallback when no rule matches."' : '' ?>><?= $label ?></option><?php endforeach; ?>
             </select><button class="btn btn-sm btn-outline-secondary">Set</button></form>
           <?php endif; ?></td>
         <td class="text-end text-nowrap">

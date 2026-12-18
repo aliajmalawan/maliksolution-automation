@@ -179,13 +179,14 @@ class ChannelController
         redirect($this->back());
     }
 
-    /** Per-channel automation mode: off | ai (n8n answers) | rules (built-in welcome/away/keyword rules = legacy behaviour). */
+    /** Per-channel automation mode: off | ai (n8n answers) | rules (built-in welcome/away/keyword rules = legacy behaviour) | rules_ai (rules first, CSR Agent when no rule matches; needs migration 035). */
     public function setAutomation(): void
     {
         $id = (int)input('id');
         $this->mine($id);
         $mode = (string)input('mode');
         if (!in_array($mode, \App\Services\N8nService::MODES, true)) { flash('danger', 'Unknown automation mode.'); redirect($this->back()); }
+        if ($mode === 'rules_ai' && !\App\Services\RulesAssistantService::csrFallbackReady()) { flash('danger', 'Rules first, CSR fallback needs database migration 035 (rules_ai). It has not been applied.'); redirect($this->back()); }
         try {
             \App\Services\N8nService::setChannelMode($id, $mode);
         } catch (\Throwable $e) {

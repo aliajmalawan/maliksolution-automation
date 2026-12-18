@@ -30,19 +30,14 @@ Hooks never throw. They do nothing until the tables exist, so deploying the code
 
 Relations: tasks, events and refs belong to an agent or a task and are deleted with it (`ON DELETE CASCADE`). Built-in agents cannot be deleted.
 
-### Phase 1 Command Center limitation
+### Command Center (server-side tasks)
 
-The Command Center is a browser-side Phase 1 draft interface. It stores the
-latest text or voice-input draft metadata in this browser's `localStorage`.
-Voice audio remains a local preview only and is not uploaded or persisted by
-the application.
-
-The existing `ai_agent_tasks` table is an execution-task store for agents that
-already report through n8n or built-in automation. It is not reused for
-Command Center drafts because a draft has no real agent, execution, status
-transition or result. No API endpoint is added in this phase. A future AI Task
-Orchestrator must define and implement the server-side submission contract
-before drafts can become real tasks.
+The Command Center on `/ai-employees` submits text or voice instructions to the server
+(`ai_task_requests`, migration 027). Each task is validated, stored, routed, queued and
+forwarded to a **separate** n8n webhook (`N8N_AI_TASKS_WEBHOOK_URL`); n8n reports back through
+the existing `/api/n8n/agent-task` contract, and a task is shown as Completed only with a stored
+result and an n8n execution id. Full contract, lifecycle and the n8n workflow outline:
+[`AI_TASK_COMMANDS.md`](AI_TASK_COMMANDS.md). Nothing is kept in the browser any more.
 
 ## 3. Secrets: where they live and where they never go
 
@@ -110,6 +105,30 @@ Everything goes through the existing session login, the `role_permissions` middl
 | n8n (machine) | Only `/api/n8n/agent-task` and `/api/n8n/action` with `X-Awan-Signature` |
 
 There is no n8n management from the dashboard. The Channels → n8n overview needs `credentials.manage` and is read-only by default (section 5).
+
+## 6b. Dashboard numbers and live updates
+
+Every card on `/ai-employees` is computed from the database on each request (`AiAgentService::summary()` / `opsSummary()`); nothing is cached or simulated.
+
+| Card | Definition |
+|---|---|
+| Total AI agents | rows in `ai_agents` |
+| Active agents | `ai_agents.status = 'active'` (switched on — not proof of a connection) |
+| Available agents | enabled, with proof of a link (report within 24 h or configured built-in), and no running / awaiting-approval task |
+| Busy agents | enabled agents with a running or awaiting-approval task |
+| Running tasks | `ai_agent_tasks.status = 'running'` |
+| Completed tasks | `status = 'completed'` |
+| Failed tasks | `status = 'failed'` **plus** Command Center tasks that failed before an agent task row existed (shown as "N not delivered") |
+| Pending approvals | `status = 'needs_approval'` |
+| Pending tasks | queued + needs approval ("N unassigned" = commands waiting in Pending assignment) |
+
+Task numbers respect the viewer's number scope (managers see only what they may see); agent numbers are the same for everyone.
+
+**Refresh.** `ai.js` uses the existing `App.realtime.watch('ai-employees')` (AJAX polling every 15 s, paused while the tab is hidden, ready for a future WebSocket transport). Each tick calls `GET /ai-employees/stats` (small JSON, same permission as the page) and, unless a dialog or form is in use, swaps the page partial. Numbers still update when the partial swap is skipped.
+
+**Indicator.** The bar above the cards is rendered as "refreshing…" and only the script changes it: *Live* (a refresh succeeded in the last 2.5 intervals), *Paused* (tab hidden or a form is open), *Not updating — last successful update HH:MM:SS* (fetches failing: offline, session ended, server error), *Connecting…* (nothing loaded yet). It never claims Live without a successful fetch. The "n8n configured" badges say only that a webhook URL is configured; they cannot prove n8n is reachable.
+
+**Limits.** This is polling, not push: changes appear within one interval (15 s) rather than instantly. A page left open in a background tab is refreshed when the tab becomes visible again.
 
 ## 7. Verified by
 

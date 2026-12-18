@@ -49,6 +49,20 @@ $icons = ['fa-robot' => 'Robot', 'fa-comments' => 'Chat', 'fa-pen-nib' => 'Write
         <div class="form-text" id="aiCbHelp">n8n webhook told about Approve / Reject. Must be on your n8n server. Stored encrypted and never shown again.</div>
         <div class="form-check mt-1 d-none" id="aiCbClearWrap"><input class="form-check-input" type="checkbox" name="callback_clear" value="1" id="aiCbClear"><label class="form-check-label small" for="aiCbClear">Remove the saved callback</label></div></div>
     </div>
+    <div class="d-none mt-4" id="aiRulesCh">
+      <div class="wa-form-sec"><span>3</span><div><b>WhatsApp Channel Assignment</b><small>Numbers answered by the Rules Assistant. Nothing is selected automatically.</small></div></div>
+      <?php $rcList = \App\Services\RulesAssistantService::channels(); $rcAllowed = allowed_channel_ids(); $rcCan = can('channels.manage'); ?>
+      <input type="hidden" name="rules_channels_present" value="1" disabled>
+      <?php if (!$rcList): ?><div class="small text-muted">No WhatsApp numbers exist yet. Add one under Channels first.</div><?php endif; ?>
+      <?php foreach ($rcList as $rc): $rcMine = $rcAllowed === null || in_array((int)$rc['id'], $rcAllowed, true); $rcOff = !$rcCan || !$rcMine; ?>
+        <div class="form-check mb-1"><input class="form-check-input rc-box" type="checkbox" name="rules_channels[]" id="rcm<?= (int)$rc['id'] ?>" value="<?= (int)$rc['id'] ?>" data-assigned="<?= $rc['assigned'] ? 1 : 0 ?>" data-lock="<?= $rcOff ? 1 : 0 ?>" data-inactive="<?= (int)$rc['is_active'] ? 0 : 1 ?>" disabled>
+          <label class="form-check-label" for="rcm<?= (int)$rc['id'] ?>"><?= e($rc['channel_name']) ?> <span class="text-muted">· <?= e($rc['masked_phone']) ?> · Phone Number ID <?= e($rc['masked_pnid']) ?></span>
+            <span class="badge text-bg-light border"><?= (int)$rc['is_active'] ? 'active' : 'inactive' ?></span> <span class="badge text-bg-light border">connection: <?= e($rc['api_status'] ?: 'not checked') ?></span>
+            <span class="badge text-bg-light border"><?= $rc['assigned'] ? 'assigned' : ($rc['automation_mode'] === 'ai' ? 'used by AI' : 'not assigned') ?></span></label></div>
+      <?php endforeach; ?>
+      <div class="form-check mt-2"><input class="form-check-input" type="checkbox" name="csr_fallback" id="rcmFb" value="1" <?= array_filter($rcList, fn($c) => $c['csr_fallback']) ? 'checked' : '' ?>><label class="form-check-label small" for="rcmFb">If no rule matches, hand the message to the CSR Agent (never both on the same message).</label></div>
+      <div class="form-check mt-2"><input class="form-check-input" type="checkbox" name="confirm_move" id="rcmMove" value="1"><label class="form-check-label small" for="rcmMove">I understand a number is either AI or Rules: assigning a number the AI (CSR Agent) answers now stops the AI on it.</label></div>
+    </div>
   </div>
   <div class="modal-footer"><button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancel</button><button class="btn btn-success" id="aiSave"><i class="fa-solid fa-check"></i> <span>Add to the team</span></button></div>
 </form></div></div>
@@ -59,4 +73,5 @@ $icons = ['fa-robot' => 'Robot', 'fa-comments' => 'Chat', 'fa-pen-nib' => 'Write
   <div class="offcanvas-body" id="aiTaskBody"><div class="text-center text-muted py-5"><span class="spinner-border spinner-border-sm"></span></div></div>
 </div>
 <script>window.AI_CAN_MANAGE = <?= $manage ? 'true' : 'false' ?>;</script>
+<script src="<?= asset('js/ai-live-state.js') ?>" defer></script>
 <script src="<?= asset('js/ai.js') ?>" defer></script>

@@ -84,7 +84,7 @@ $modeLabel = ['ai' => ['AI (n8n)', 'ok'], 'rules' => ['Rules (built-in)', 'warn'
                 <form method="post" action="<?= url('/channels/automation') ?>" class="mode-form"><?= csrf_field() ?>
                   <input type="hidden" name="id" value="<?= (int)$c['id'] ?>"><input type="hidden" name="back" value="/integrations/n8n">
                   <select name="mode" class="form-select form-select-sm" aria-label="Automation mode for <?= e($c['name']) ?>" onchange="this.form.requestSubmit()">
-                    <?php foreach (['ai' => 'AI (n8n)', 'rules' => 'Rules (built-in)', 'off' => 'Off'] as $k => $l): ?><option value="<?= $k ?>"<?= $m === $k ? ' selected' : '' ?>><?= $l ?></option><?php endforeach; ?>
+                    <?php foreach (['ai' => 'AI (n8n)', 'rules' => 'Rules (built-in)', 'off' => 'Off'] + (\App\Services\RulesAssistantService::csrFallbackReady() || $m === 'rules_ai' ? ['rules_ai' => 'Rules → CSR Agent'] : []) as $k => $l): ?><option value="<?= $k ?>"<?= $m === $k ? ' selected' : '' ?><?= $k === 'rules_ai' ? ' title="Rules first, CSR fallback when no rule matches."' : '' ?>><?= $l ?></option><?php endforeach; ?>
                   </select>
                   <noscript><button class="btn btn-sm btn-outline-secondary">Set</button></noscript>
                 </form>

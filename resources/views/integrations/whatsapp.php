@@ -19,6 +19,7 @@ $modeOpts = [
     'ai'    => ['fa-wand-magic-sparkles', 'AI (n8n)', 'Messages are forwarded to your n8n AI workflow, which replies for you.'],
     'off'   => ['fa-power-off', 'Off', 'No automatic replies. Only agents answer.'],
 ];
+if (\App\Services\RulesAssistantService::csrFallbackReady()) $modeOpts['rules_ai'] = ['fa-code-branch', 'Rules → CSR', 'Rules first, CSR fallback when no rule matches.'];
 $copyBtn = fn(string $v, string $what) => '<button type="button" class="wa-icon-btn" data-copy="' . e($v) . '" data-what="' . e($what) . '" title="Copy ' . e($what) . '" aria-label="Copy ' . e($what) . '"><i class="fa-regular fa-copy"></i></button>';
 ?>
 <div class="page-pad int-page ep-page wa-page">

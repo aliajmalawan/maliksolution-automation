@@ -43,7 +43,7 @@ if (str_starts_with($path, '/api/v1/') || $path === '/__control/api') {
     }
     http_response_code(404); echo '{"message":"not found"}'; exit;
 }
-if ($path !== '/hook' && $path !== '/ai-callback') { http_response_code(404); exit; } // /ai-callback: a separate approval webhook (AI Employees)
+if (!in_array($path, ['/hook', '/ai-callback', '/ai-tasks'], true)) { http_response_code(404); exit; } // /ai-callback: approval webhook, /ai-tasks: Command Center task webhook (AI Employees)
 $raw = file_get_contents('php://input');
 $ts = $_SERVER['HTTP_X_AWAN_TIMESTAMP'] ?? ''; $sig = $_SERVER['HTTP_X_AWAN_SIGNATURE'] ?? '';
 $valid = $secret !== '' && hash_equals($secret, $sig);

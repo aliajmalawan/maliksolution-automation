@@ -24,6 +24,7 @@ $sections = [
         ['contacts',  '/contacts',  'fa-address-book',   'Contacts',             null],
         ['agents',    '/agents',    'fa-user-group',     'Agents & Teams',       'users.manage|teams.manage|permissions.manage'],
         ['templates', '/templates', 'fa-file-lines',     'Message Templates',    null],
+        ['handover', '/handover', 'fa-handshake-angle', 'Human handover', 'conversations.reply|conversations.assign|agents.monitor'],
     ],
     'Insights' => [
         ['reports',   '/reports',   'fa-chart-column',   'Reports & Analytics',  'reports.view'],

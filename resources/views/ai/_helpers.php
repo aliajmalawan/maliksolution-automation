@@ -103,12 +103,15 @@ if (!function_exists('ai_status_meta')) {
               <div class="ai-dept"><?= e($a['department'] ?: 'General') ?></div>
               <h3><a href="<?= $href ?>"><?= e($a['name']) ?></a></h3>
               <p><?= e($a['role']) ?></p>
+              <?php if (!empty($a['description'])): ?><p class="ai-desc" title="<?= e($a['description']) ?>"><?= e(mb_strimwidth((string)$a['description'], 0, 120, '…')) ?></p><?php endif; ?>
             </div>
             <span class="ai-state tone-<?= $stTone ?>"><?php if ($a['state'] === 'working'): ?><span class="ai-eq"><i></i><i></i><i></i></span><?php elseif ($planned): ?><i class="fa-regular fa-calendar"></i><?php endif; ?><?= $stLbl ?></span>
           </header>
           <dl class="ai-facts">
             <div><dt>AI model</dt><dd><?= $a['model'] ? e($a['model']) : '<span class="text-muted">Not set</span>' ?></dd></div>
             <div><dt>Platform</dt><dd><?= e(ai_platform($a['platform'])) ?></dd></div>
+            <div><dt>Enabled</dt><dd><?= $a['ops']['enabled'] ? 'Yes' : 'No' ?></dd></div>
+            <div title="<?= e($a['ops']['reason']) ?>"><dt>Status</dt><dd><span class="int-pill pill-<?= e($a['ops']['tone']) ?>" data-ops="<?= e($a['ops']['state']) ?>"><span class="dot"></span><?= e($a['ops']['label']) ?></span></dd></div>
             <div class="conn"><dt>Connection</dt><dd><span class="int-pill pill-<?= $cTone ?>"><span class="dot"></span><?= e($cLbl) ?></span></dd></div>
           </dl>
           <?php if ($show): ?>
@@ -138,7 +141,9 @@ if (!function_exists('ai_status_meta')) {
               <div class="ai-now-empty"><i class="fa-regular fa-moon"></i> No tasks yet<?= $a['source'] ? '' : ' — waiting for its first report from ' . e(ai_platform($a['platform'])) ?></div>
             <?php endif; ?>
           </div>
+          <?php if ($a['ops']['reason'] !== ''): ?><p class="ai-ops-why"><?= e($a['ops']['reason']) ?><?= $a['ops']['basis'] === 'configuration' && $a['ops']['connected'] ? ' (from configuration, not a live check)' : '' ?></p><?php endif; ?>
           <dl class="ai-stats">
+            <div><dt>Assigned</dt><dd><?= number_format($a['ops']['assigned']) ?></dd></div>
             <div><dt>Completed</dt><dd><?= number_format($s['ok_total']) ?></dd></div>
             <div><dt>Failed</dt><dd class="<?= $s['fail_total'] ? 'text-danger' : '' ?>"><?= number_format($s['fail_total']) ?></dd></div>
             <div><dt>Success · 7d</dt><dd><?= $s['rate'] === null ? '—' : $s['rate'] . '%' ?></dd></div>

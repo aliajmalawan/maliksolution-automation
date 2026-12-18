@@ -11,3 +11,4 @@
 *.lock
 /storage/queue/*
 !/storage/queue/.gitkeep
+/storage/ai-commands/*

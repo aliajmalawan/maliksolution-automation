@@ -18,7 +18,9 @@ use App\Models\Channel;
 class N8nService
 {
     public const CONTRACT_VERSION = 1;
-    public const MODES = ['off', 'ai', 'rules'];
+    public const MODES = ['off', 'ai', 'rules', 'rules_ai'];
+    /** Modes in which the AI (n8n) may answer. rules_ai = the Rules Assistant first; only a message that matches no rule is queued for the AI, see enqueueAfterNoMatch(). */
+    public const AI_MODES = ['ai', 'rules_ai'];
     public const MAX_ATTEMPTS = 8;
     private const BACKOFF = [30, 120, 600, 1800, 7200, 14400, 28800]; // seconds before attempt 2..8
     private const STALE_LOCK_MINUTES = 5;
@@ -173,7 +175,7 @@ class N8nService
      */
     public static function aiAllowed(array $row): ?string
     {
-        if (($row['automation_mode'] ?? 'rules') !== 'ai') return 'automation_mode_not_ai';
+        if (!in_array($row['automation_mode'] ?? 'rules', self::AI_MODES, true)) return 'automation_mode_not_ai';
         if (!self::aiSwitchOn()) return 'ai_switched_off';            // Automation Settings → AI auto-reply master switch
         if ((int)($row['is_active'] ?? 1) !== 1) return 'channel_inactive';
         if ((int)($row['ai_paused'] ?? 0) === 1) return 'paused';
@@ -192,7 +194,7 @@ class N8nService
             $st->execute([$convId]);
             $r = $st->fetch();
         } catch (\Throwable $e) { return null; } // migration 012 not applied yet
-        if (!$r || $r['automation_mode'] !== 'ai') return null;
+        if (!$r || !in_array($r['automation_mode'], self::AI_MODES, true)) return null;
         return ['paused' => (int)$r['ai_paused'] === 1, 'reason' => $r['ai_paused_reason'], 'disabled' => !self::aiSwitchOn()];
     }
 
@@ -203,7 +205,35 @@ class N8nService
         $st = db()->prepare(self::MSG_SQL); $st->execute([$messageId]);
         $r = $st->fetch();
         if (!$r || $r['direction'] !== 'in' || $r['message_type'] !== 'text' || trim((string)$r['message_body']) === '' || empty($r['wamid'])) return;
+        if (($r['automation_mode'] ?? '') === 'rules_ai') return; // rules first: AutomationService forwards the message through enqueueAfterNoMatch() only when no rule answered
         if (self::aiAllowed($r) !== null) return;
+        self::queueInbound($r, $messageId);
+    }
+
+    /**
+     * rules_ai mode only: the Rules Assistant found no rule for this message, so queue it for the CSR Agent.
+     * Same event id as enqueueInbound() (derived from the WhatsApp message id): a re-processed webhook can never queue a second event.
+     * @return ?string null = queued; otherwise the reason it was NOT queued (never throws)
+     */
+    public static function enqueueAfterNoMatch(int $messageId): ?string
+    {
+        try {
+            if (!self::configured()) return 'n8n_not_configured';
+            $st = db()->prepare(self::MSG_SQL); $st->execute([$messageId]);
+            $r = $st->fetch();
+            if (!$r || $r['direction'] !== 'in' || $r['message_type'] !== 'text' || trim((string)$r['message_body']) === '' || empty($r['wamid'])) return 'not_an_eligible_message';
+            if (($r['automation_mode'] ?? '') !== 'rules_ai') return 'automation_mode_not_rules_ai';
+            if (($why = self::aiAllowed($r)) !== null) return $why;
+            self::queueInbound($r, $messageId);
+            return null;
+        } catch (\Throwable $e) {
+            log_error('n8n enqueue (after no rule match) failed: ' . $e->getMessage());
+            return 'enqueue_failed';
+        }
+    }
+
+    private static function queueInbound(array $r, int $messageId): void
+    {
         $eventId = self::uuidFrom('message.received|' . $r['wamid']); // deterministic: a re-processed webhook can never queue a second event
         self::enqueue($eventId, 'message.received', (int)$r['conversation_id'], $messageId, self::envelope($eventId, 'message.received', date('c', strtotime((string)$r['timestamp'])), self::messageBody($r)));
         $who = $r['contact_name'] ?: '+' . $r['wa_id'];
@@ -225,7 +255,7 @@ class N8nService
             if (!$messageId) return;
             $st = db()->prepare(self::MSG_SQL); $st->execute([$messageId]);
             $r = $st->fetch();
-            if (!$r || ($r['automation_mode'] ?? 'rules') !== 'ai') return;                    // only channels wired to the AI agent
+            if (!$r || !in_array($r['automation_mode'] ?? 'rules', self::AI_MODES, true)) return;   // only channels wired to the AI agent
             $lead = LeadAutomationService::contextFor($contactId);
             if (!$lead) return;
             $eventId = self::uuidFrom('lead.created|' . $source . '|' . $externalId);
@@ -246,7 +276,7 @@ class N8nService
             $st = db()->prepare(self::MSG_SQL); $st->execute([$messageId]);
             $r = $st->fetch();
             if (!$r || $r['direction'] !== 'out' || $r['sender_type'] !== 'agent' || empty($r['sent_by_user_id'])) return;
-            if (($r['automation_mode'] ?? 'rules') !== 'ai') return; // only channels wired to n8n
+            if (!in_array($r['automation_mode'] ?? 'rules', self::AI_MODES, true)) return; // only channels wired to n8n
             $u = db()->prepare('SELECT id, name FROM users WHERE id=?'); $u->execute([$r['sent_by_user_id']]);
             $agent = $u->fetch() ?: ['id' => (int)$r['sent_by_user_id'], 'name' => null];
             $eventId = self::uuidFrom('message.sent_by_agent|' . $messageId);
@@ -400,7 +430,7 @@ class N8nService
 
         // 3) which channels hand their chats to the AI
         $modes = self::channelModes();
-        $aiNames = db()->query("SELECT channel_name FROM whatsapp_channels WHERE automation_mode='ai' AND is_active=1 ORDER BY id")->fetchAll(\PDO::FETCH_COLUMN);
+        $aiNames = db()->query("SELECT channel_name FROM whatsapp_channels WHERE automation_mode IN ('ai','rules_ai') AND is_active=1 ORDER BY id")->fetchAll(\PDO::FETCH_COLUMN);
         if ($aiNames) $inUse = true;
         if ($aiNames) $row('Channels in AI mode', 'ok', implode(', ', array_map(fn($n) => (string)$n, $aiNames)));
         else { $row('Channels in AI mode', 'warn', 'None — every channel is on “Rules” or “Off”'); $issues[] = 'Open WhatsApp Channels and set the number that n8n should answer to “AI (n8n)”.'; }

@@ -26,7 +26,7 @@ final class AiAgentService
         'handoff' => ['Handed over work', 'info', 'fa-share'], 'approval' => ['Approval decision', 'ok', 'fa-gavel'],
         'log' => ['Update', 'off', 'fa-circle-info'], 'status' => ['Status change', 'off', 'fa-toggle-on'],
     ];
-    public const MIGRATIONS = ['017_ai_agents.php', '018_ai_agent_roster.php', '019_social_media_department.php', '020_ai_agent_refs_and_secrets.php'];
+    public const MIGRATIONS = ['017_ai_agents.php', '018_ai_agent_roster.php', '019_social_media_department.php', '020_ai_agent_refs_and_secrets.php', '027_ai_task_commands.php', '028_ai_task_approvals.php', '029_ai_departments_support_admin.php', '030_csr_agent.php', '031_rules_assistant.php', '032_csr_knowledge_topics.php', '033_handover_events.php', '034_agent_health_reports.php', '035_rules_ai_mode.php'];
     /** execution reference systems => label (ai_agent_task_refs.system) */
     public const REF_SYSTEMS = ['n8n_execution' => 'n8n execution', 'n8n_workflow' => 'n8n workflow', 'n8n_event' => 'n8n event id', 'n8n_reply' => 'n8n reply id',
         'inbox_message' => 'Inbox message', 'whatsapp_message' => 'WhatsApp message id', 'lead_followup' => 'Lead follow-up', 'external' => 'Your id (external_id)'];
@@ -305,12 +305,19 @@ final class AiAgentService
     /** Approve / reject a task waiting for approval. Tells the agent's n8n callback (if any) and records who decided. */
     public static function decide(int $taskId, string $decision, ?string $note, int $userId, string $userName): array
     {
+        $orig = $decision;
         $decision = $decision === 'approve' ? 'approved' : 'rejected';
         $st = db()->prepare('SELECT t.*, a.callback_enc, a.name AS agent_name, a.slug FROM ai_agent_tasks t JOIN ai_agents a ON a.id=t.agent_id WHERE t.id=?');
         $st->execute([$taskId]);
         $t = $st->fetch();
         if (!$t) throw new \RuntimeException('Task not found.');
         if ($t['status'] !== 'needs_approval') throw new \RuntimeException('This task is not waiting for approval any more.');
+        $cmd = null; try { $cmd = $t['external_id'] !== null ? AiTaskCommandService::byUuid((string)$t['external_id']) : null; } catch (\Throwable) { }
+        if ($cmd) {   // Command Center task: one decision path (history, n8n notice, never completed by the click itself)
+            try { $r = AiTaskCommandService::decide((int)$cmd['id'], $orig, $note, $userId, $userName); } catch (\InvalidArgumentException $e) { throw new \RuntimeException($e->getMessage()); }
+            return ['decision' => $orig === 'approve' ? 'approved' : ($orig === 'reject' ? 'rejected' : 'changes'), 'status' => $r['status'] === 'awaiting_approval' ? 'needs_approval' : $r['status'], 'callback' => null];
+        }
+        if ($orig === 'changes') throw new \RuntimeException('Request changes is available for Command Center tasks only.');
         $note = $note !== null ? mb_substr(trim($note), 0, 500) : null;
         $u = db()->prepare("UPDATE ai_agent_tasks SET decision=?, decision_note=?, decided_by=?, decided_at=NOW(), status=?, progress=IF(?='completed',100,progress),
                                    finished_at=IF(?='running',NULL,NOW()), updated_at=NOW() WHERE id=? AND status='needs_approval'");
@@ -437,6 +444,7 @@ final class AiAgentService
         if ($agent['status'] === 'planned') return [409, ['ok' => false, 'error' => 'This AI employee is still a planned role. Activate it on the AI Employees dashboard first.', 'reason' => 'planned']];
 
         if ($action === 'heartbeat') { self::touch($aid); return [200, ['ok' => true, 'agent' => $slug, 'status' => $agent['status']]]; }
+        if ($action === 'health') return self::recordHealth($agent, $in);
 
         $ext = is_scalar($in['external_id'] ?? null) ? trim((string)$in['external_id']) : '';
         if ($ext !== '' && !preg_match('/^[A-Za-z0-9._:\-]{1,100}$/', $ext)) return [422, ['ok' => false, 'error' => 'external_id: 1–100 letters, digits, . _ : -']];
@@ -463,14 +471,33 @@ final class AiAgentService
             return [200, ['ok' => true]];
         }
 
-        if ($action !== 'task') return [422, ['ok' => false, 'error' => 'Unknown action. Use task, log, get or heartbeat.']];
+        if ($action !== 'task') return [422, ['ok' => false, 'error' => 'Unknown action. Use task, log, get, heartbeat or health.']];
         if ($agent['status'] === 'paused') return [409, ['ok' => false, 'error' => 'This AI employee is paused on the dashboard.', 'reason' => 'paused']];
         if ($ext === '') return [422, ['ok' => false, 'error' => 'external_id is required (your own id for this task, e.g. the n8n execution id)']];
         $status = (string)($in['status'] ?? 'running');
         if (!in_array($status, self::STATUSES, true)) return [422, ['ok' => false, 'error' => 'status must be one of: ' . implode(', ', self::STATUSES)]];
         $title = trim((string)($in['title'] ?? ''));
-        $st = db()->prepare('SELECT id FROM ai_agent_tasks WHERE agent_id=? AND external_id=?'); $st->execute([$aid, $ext]);
-        $exists = (bool)$st->fetchColumn();
+        $st = db()->prepare('SELECT id,output,status FROM ai_agent_tasks WHERE agent_id=? AND external_id=?'); $st->execute([$aid, $ext]);
+        $prior = $st->fetch();
+        $exists = (bool)$prior;
+        $cmd = $ext !== '' ? AiTaskCommandService::byUuid($ext) : null; // a task submitted from the Command Center: stricter rules, see below
+        if ($cmd) {
+            if ($cmd['status'] === 'cancelled') return [409, ['ok' => false, 'error' => 'This task was cancelled by an administrator. Stop the run.', 'reason' => 'cancelled']];
+            if ($cmd['status'] === 'draft') return [409, ['ok' => false, 'error' => 'This task has not been submitted yet.', 'reason' => 'draft']];
+            if ($cmd['dispatch_status'] === 'unrouted') return [409, ['ok' => false, 'error' => 'This task is still pending assignment and has not been sent to n8n.', 'reason' => 'pending_assignment']];
+            if ($cmd['agent_id'] && (int)$cmd['agent_id'] !== $aid) return [409, ['ok' => false, 'error' => 'This task was routed to a different AI employee.', 'reason' => 'wrong_agent']];
+            if (!$cmd['agent_id']) { try { AiTaskCommandService::assertAgentAllowed($agent); } catch (\InvalidArgumentException $e) { return [409, ['ok' => false, 'error' => $e->getMessage(), 'reason' => 'agent_not_allowed']]; }
+                if ($cmd['department'] && (string)$agent['department'] !== (string)$cmd['department']) return [409, ['ok' => false, 'error' => 'This task was routed to the ' . $cmd['department'] . ' department; choose an employee from it.', 'reason' => 'wrong_department']]; }
+            if ($prior && $prior['status'] === 'needs_approval' && !in_array($status, ['needs_approval', 'failed'], true)) // only a person moves it on (Approve / Reject / Request changes)
+                return [409, ['ok' => false, 'error' => 'This task is waiting for a human decision. n8n cannot continue it until an administrator approves it.', 'reason' => 'approval_pending']];
+            if ($status === 'completed') { // a verified result: the answer itself and the n8n execution that produced it
+                $outNow = $in['output'] ?? null; if (is_array($outNow)) $outNow = json_encode($outNow);
+                $hasOut = (is_scalar($outNow) && trim(redact_secrets((string)$outNow)) !== '') || ($prior && trim((string)$prior['output']) !== '');
+                $hasExec = (!empty($in['execution_id']) && is_scalar($in['execution_id'])) || ($prior && (bool)db()->query('SELECT 1 FROM ai_agent_task_refs WHERE task_id=' . (int)$prior['id'] . " AND system='n8n_execution' LIMIT 1")->fetchColumn());
+                if (!$hasOut || !$hasExec) return [422, ['ok' => false, 'error' => 'A task from the Command Center can only be completed with its result: send "output" and "execution_id" together with status completed.', 'reason' => 'result_required']];
+            }
+            if (!$exists && $title === '') $title = mb_strimwidth(trim(preg_replace('/\s+/', ' ', (string)$cmd['instruction'])) ?: 'Voice instruction', 0, 120, '…');
+        }
         if (!$exists && $title === '') return [422, ['ok' => false, 'error' => 'title is required for a new task']];
         $parent = null;
         if (!empty($in['parent']) && is_array($in['parent'])) { // delegation: {agent, external_id} of the task that handed this work over
@@ -494,6 +521,7 @@ final class AiAgentService
             'error' => is_scalar($in['error'] ?? null) ? (string)$in['error'] : null, 'parent_task_id' => $parent['id'] ?? null,
             'duration_ms' => isset($in['duration_ms']) ? (int)$in['duration_ms'] : null,
         ], fn($v) => $v !== null));
+        if ($cmd) { AiTaskCommandService::noteReported($cmd); if (!$cmd['agent_id']) AiTaskCommandService::adopt($cmd, $agent); }
         if ($parent && !$exists) self::event((int)$parent['agent']['id'], $parent['id'], $parent['agent']['name'] . ' handed “' . mb_substr($title, 0, 120) . '” to ' . $agent['name'], 'handoff', $aid);
         return [200, ['ok' => true, 'task_id' => $id, 'created' => !$exists]];
     }
@@ -514,8 +542,9 @@ final class AiAgentService
                     SUM(status='completed') AS ok_total, SUM(status='failed') AS fail_total,
                     SUM(status IN ('queued')) AS queued, SUM(status='running') AS running, SUM(status='needs_approval') AS approval,
                     AVG(CASE WHEN status='completed' AND finished_at >= NOW() - INTERVAL 7 DAY THEN duration_ms END) AS avg_ms,
-                    MAX(COALESCE(finished_at, started_at, created_at)) AS last_run
-                  FROM ai_agent_tasks GROUP BY agent_id") as $r) $stats[(int)$r['agent_id']] = $r;
+                    MAX(COALESCE(finished_at, started_at, created_at)) AS last_run,
+                    MAX(CASE WHEN status='failed' THEN finished_at END) AS last_fail_at, MAX(CASE WHEN status='completed' THEN finished_at END) AS last_ok_at
+                  FROM (SELECT t.* FROM ai_agent_tasks t LEFT JOIN conversations c0 ON c0.id=t.conversation_id WHERE 1=1" . self::scopeSql('t', 'c0') . ") ai_agent_tasks GROUP BY agent_id") as $r) $stats[(int)$r['agent_id']] = $r;
         $cur = [];
         foreach (db()->query("SELECT t.* FROM ai_agent_tasks t JOIN (SELECT t0.agent_id, MAX(t0.id) id FROM ai_agent_tasks t0 LEFT JOIN conversations c0 ON c0.id=t0.conversation_id WHERE t0.status IN ('running','queued')" . self::scopeSql('t0', 'c0') . " GROUP BY t0.agent_id) x ON x.id=t.id") as $r) $cur[(int)$r['agent_id']] = $r;
         $wait = [];
@@ -541,8 +570,74 @@ final class AiAgentService
             $a['state'] = $a['status'] === 'planned' ? 'planned' : ($a['status'] === 'paused' ? 'paused' : ($a['current'] && $a['current']['status'] === 'running' ? 'working'
                 : ($a['waiting'] ? 'approval' : ($a['current'] ? 'queued' : ($a['last'] && $a['last']['status'] === 'failed' ? 'error' : 'idle')))));
             $a['connection'] = self::connection($a, $n8n);
+            $a['ops'] = self::ops($a, $s);
         }
         return $agents;
+    }
+
+    /** An agent counts as Connected while it has reported (heartbeat or task) within this many seconds — the same window connection() uses. */
+    public const REPORT_FRESH = 86400;
+    /** A failed task is the agent's current Error for this long, unless a later task succeeded. */
+    public const ERROR_WINDOW = 86400;
+    /** Built-in agents have no heartbeat: their connection is read from configuration, which is not a live ping. */
+    private const CONFIG_BASED = ['n8n_reply', 'rules', 'lead_followup'];
+
+    /**
+     * Operational status, derived only from evidence in the database — never from the enabled flag alone.
+     *
+     *   Enabled    the record is switched on (status 'active'). Planned and paused roles are not enabled.
+     *   Connected  enabled AND there is evidence of a working link: it reported (heartbeat / task) within REPORT_FRESH, or — for the
+     *              built-in agents — its integration is configured (basis 'configuration': not a live ping).
+     *   Available  connected, nothing running and nothing waiting for approval.
+     *   Busy       connected and a task is running or waiting for approval (queued-only work does not make an agent Busy).
+     *   Offline    enabled but no evidence of a link: never reported, quiet for over REPORT_FRESH, or its integration is switched off.
+     *   Error      enabled and its integration is misconfigured, or its most recent finished task failed within ERROR_WINDOW.
+     *   Disabled   planned or paused: none of the above applies.
+     *
+     * assigned = tasks queued + running + waiting for approval; completed / failed = all-time, within the viewer's number scope.
+     *
+     * @param array $s the agent's row from the stats query in overview() (may be empty)
+     * @return array{enabled:bool,connected:bool,state:string,label:string,tone:string,reason:string,basis:?string,evidence_at:?string,assigned:int,completed:int,failed:int}
+     */
+    public static function ops(array $a, array $s): array
+    {
+        $running = (int)($s['running'] ?? 0); $approval = (int)($s['approval'] ?? 0); $queued = (int)($s['queued'] ?? 0);
+        $out = ['enabled' => false, 'connected' => false, 'state' => 'disabled', 'label' => 'Disabled', 'tone' => 'off', 'reason' => '', 'basis' => null, 'evidence_at' => null,
+                'assigned' => $queued + $running + $approval, 'completed' => (int)($s['ok_total'] ?? 0), 'failed' => (int)($s['fail_total'] ?? 0)];
+        if ($a['status'] === 'planned') return ['label' => 'Planned', 'reason' => 'Planned role — not enabled, not connected.'] + $out;
+        if ($a['status'] === 'paused') return ['label' => 'Paused', 'reason' => 'Paused on the dashboard — it receives no work.'] + $out;
+        $out['enabled'] = true;
+        $builtIn = in_array((string)($a['source'] ?? ''), self::CONFIG_BASED, true);
+        $out['basis'] = $builtIn ? 'configuration' : 'report';
+        $out['evidence_at'] = $builtIn ? null : ($a['last_seen_at'] ?: null);
+        [$ct, $cl] = $a['connection'] ?? self::connection($a);
+        $failAt = !empty($s['last_fail_at']) ? strtotime((string)$s['last_fail_at']) : 0;
+        $okAt = !empty($s['last_ok_at']) ? strtotime((string)$s['last_ok_at']) : 0;
+        $recentFail = $failAt > 0 && $failAt > time() - self::ERROR_WINDOW && $failAt >= $okAt;
+        if ($ct === 'bad') return ['state' => 'error', 'label' => 'Error', 'tone' => 'bad', 'reason' => $cl] + $out;
+        if ($ct !== 'ok') return ['state' => 'offline', 'label' => 'Offline', 'tone' => 'off', 'reason' => $cl] + $out;
+        $out['connected'] = true;
+        if ($recentFail) return ['state' => 'error', 'label' => 'Error', 'tone' => 'bad', 'reason' => 'Its latest task failed ' . self::ago((string)$s['last_fail_at']) . '.'] + $out;
+        if ($running > 0) return ['state' => 'busy', 'label' => 'Busy', 'tone' => 'run', 'reason' => $running . ' task' . ($running === 1 ? '' : 's') . ' running.'] + $out;
+        if ($approval > 0) return ['state' => 'busy', 'label' => 'Busy', 'tone' => 'run', 'reason' => 'Waiting for ' . $approval . ' approval' . ($approval === 1 ? '' : 's') . '.'] + $out;
+        return ['state' => 'available', 'label' => 'Available', 'tone' => 'ok', 'reason' => $queued ? $queued . ' queued, none running.' : 'Connected, no work in progress.'] + $out;
+    }
+
+    private static function ago(string $ts): string
+    {
+        $d = max(0, time() - strtotime($ts));
+        return $d < 3600 ? max(1, (int)floor($d / 60)) . ' min ago' : (int)floor($d / 3600) . ' h ago';
+    }
+
+    /** Counts of agents per operational state, from the same ops() results the cards show. */
+    public static function opsSummary(array $agents): array
+    {
+        $o = ['total' => count($agents), 'enabled' => 0, 'connected' => 0, 'available' => 0, 'busy' => 0, 'offline' => 0, 'error' => 0, 'disabled' => 0];
+        foreach ($agents as $a) {
+            $p = $a['ops'] ?? null; if (!$p) continue;
+            $o['enabled'] += $p['enabled'] ? 1 : 0; $o['connected'] += $p['connected'] ? 1 : 0; $o[$p['state']]++;
+        }
+        return $o;
     }
 
     /** [state ok|warn|bad|off, label] */
@@ -552,11 +647,101 @@ final class AiAgentService
         if ($a['status'] === 'paused') return ['off', 'Paused'];
         $n8n ??= N8nService::configured();
         return match ($a['source']) {
-            'n8n_reply' => !$n8n ? ['bad', 'n8n not configured'] : (array_filter(N8nService::channelModes(), fn($m) => $m === 'ai') ? ['ok', 'Connected to n8n'] : ['warn', 'No number set to AI']),
-            'rules' => \App\Models\Setting::get('automation_enabled') !== '1' ? ['warn', 'Automation switched off'] : (array_filter(N8nService::channelModes(), fn($m) => $m === 'rules') ? ['ok', 'Built in · active'] : ['warn', 'No number set to Rules']),
+            'n8n_reply' => !$n8n ? ['bad', 'n8n not configured'] : (array_filter(N8nService::channelModes(), fn($m) => in_array($m, ['ai', 'rules_ai'], true)) ? ['ok', 'Connected to n8n'] : ['warn', 'No number set to AI']),
+            'rules' => RulesAssistantService::connectionPair(),
             'lead_followup' => \App\Models\Setting::get('lead_ai_enabled', '0') === '1' ? ['ok', 'Built in · active'] : ['warn', 'Switched off in EduPortal'],
-            default => $a['last_seen_at'] && strtotime((string)$a['last_seen_at']) > time() - 86400 ? ['ok', 'Reporting'] : ($a['last_seen_at'] ? ['warn', 'Quiet for over a day'] : ['off', 'Waiting for first report']),
+            default => self::healthRequired($a) ? self::healthConnection($a) : ($a['last_seen_at'] && strtotime((string)$a['last_seen_at']) > time() - 86400 ? ['ok', 'Reporting'] : ($a['last_seen_at'] ? ['warn', 'Quiet for over a day'] : ['off', 'Waiting for first report'])),
         };
+    }
+
+    // ------------------------------------------------------------------ verified health reports (n8n agents such as Hira)
+    /** Checks the n8n workflow must report about itself (booleans). callback_ok is also required when the agent has a callback URL. */
+    public const HEALTH_CHECKS = [
+        'workflow_active'    => 'The workflow is active in n8n',
+        'whatsapp_mapped'    => 'The WhatsApp number mapping works',
+        'takeover_respected' => 'It stops when the AI is paused or a human took over',
+        'duplicate_guard'    => 'It does not answer the same message twice',
+        'callback_ok'        => 'Its callback answers',
+    ];
+    /** Checks the SERVER verifies itself. */
+    public const HEALTH_SERVER_CHECKS = ['agent_id_match' => 'The reported agent id is this agent', 'agent_active' => 'The agent is switched on', 'ai_number_ready' => 'A WhatsApp number is set to AI mode'];
+    public const HEALTH_FRESH = 21600; // a passing report counts for 6 hours
+
+    public static function healthReady(): bool
+    {
+        static $r = null;
+        if ($r !== null) return $r;
+        try { db()->query('SELECT 1 FROM ai_agent_health LIMIT 1'); return $r = true; } catch (\Throwable) { return $r = false; }
+    }
+
+    /** Agents that must prove themselves with a health report before they can show as Connected: the ones listed in the setting (default Hira) and any that ever sent one. */
+    public static function healthRequired(array $a): bool
+    {
+        if (!empty($a['source']) || ($a['platform'] ?? '') === 'builtin') return false;
+        $slugs = array_filter(array_map('trim', explode(',', (string)\App\Models\Setting::get('health_required_slugs', 'hira-csr-agent'))));
+        if (in_array((string)$a['slug'], $slugs, true)) return true;
+        return self::healthReady() && (bool)self::latestHealth((int)$a['id']);
+    }
+
+    public static function latestHealth(int $agentId): ?array
+    {
+        if (!self::healthReady()) return null;
+        $st = db()->prepare('SELECT * FROM ai_agent_health WHERE agent_id=? ORDER BY id DESC LIMIT 1'); $st->execute([$agentId]);
+        return $st->fetch() ?: null;
+    }
+
+    public static function healthHistory(int $agentId, int $n = 10): array
+    {
+        if (!self::healthReady()) return [];
+        $st = db()->prepare('SELECT * FROM ai_agent_health WHERE agent_id=? ORDER BY id DESC LIMIT ' . max(1, min(50, $n))); $st->execute([$agentId]);
+        return $st->fetchAll();
+    }
+
+    /** [state, label] for an agent that must send health reports. */
+    public static function healthConnection(array $a): array
+    {
+        if (!self::healthReady()) return ['off', 'Needs migration 034 (health reports)'];
+        $h = self::latestHealth((int)$a['id']);
+        if (!$h) return ['off', 'Waiting for first health report'];
+        if (!(int)$h['ok']) return ['bad', 'Health check failing: ' . mb_strimwidth((string)$h['failed'], 0, 70, '…')];
+        if (strtotime((string)$h['reported_at']) < time() - self::HEALTH_FRESH) return ['warn', 'Health report is stale (last ' . date('d M H:i', strtotime((string)$h['reported_at'])) . ')'];
+        return ['ok', 'Connected · health verified'];
+    }
+
+    /** POST /api/n8n/agent-task  action=health. The server, not the sender, decides whether the agent is healthy. */
+    private static function recordHealth(array $agent, array $in): array
+    {
+        if (!self::healthReady()) return [503, ['ok' => false, 'error' => 'Health reports need migration 034_agent_health_reports. Run the migration first.']];
+        $aid = (int)$agent['id'];
+        $exec = is_scalar($in['execution_id'] ?? null) ? trim((string)$in['execution_id']) : '';
+        if ($exec !== '' && !preg_match('/^[A-Za-z0-9._:\-]{1,100}$/', $exec)) return [422, ['ok' => false, 'error' => 'execution_id: 1–100 letters, digits, . _ : -']];
+        $sent = is_array($in['checks'] ?? null) ? $in['checks'] : [];
+        $required = ['workflow_active', 'whatsapp_mapped', 'takeover_respected', 'duplicate_guard'];
+        if (!empty($agent['callback_url']) || !empty($agent['callback_enc'])) $required[] = 'callback_ok';
+        $checks = []; $failed = [];
+        foreach ($required as $k) {                       // only an explicit JSON true counts; a missing or any other value is a failure
+            $checks[$k] = ($sent[$k] ?? null) === true;
+            if (!$checks[$k]) $failed[] = $k . (($sent[$k] ?? null) === null ? ' (not reported)' : '');
+        }
+        $checks['agent_id_match'] = isset($in['agent_id']) && is_scalar($in['agent_id']) && (string)(int)$in['agent_id'] === (string)$in['agent_id'] && (int)$in['agent_id'] === $aid;
+        if (!$checks['agent_id_match']) $failed[] = 'agent_id_match';
+        $checks['agent_active'] = $agent['status'] === 'active';
+        if (!$checks['agent_active']) $failed[] = 'agent_active';
+        $checks['ai_number_ready'] = (int)db()->query("SELECT COUNT(*) FROM whatsapp_channels WHERE is_active=1 AND automation_mode IN ('ai','rules_ai')")->fetchColumn() > 0;
+        if (!$checks['ai_number_ready']) $failed[] = 'ai_number_ready';
+        $ok = !$failed;
+        $prev = self::latestHealth($aid);
+        $version = isset($in['version']) && is_scalar($in['version']) ? mb_substr(preg_replace('/[^\w.\- +:]/u', '', (string)$in['version']) ?? '', 0, 40) : null;
+        $detail = isset($in['detail']) && is_scalar($in['detail']) ? mb_substr(redact_secrets(trim(preg_replace('/\s+/', ' ', (string)$in['detail']) ?? '')), 0, 200) : null;
+        $ins = db()->prepare('INSERT IGNORE INTO ai_agent_health (agent_id,ok,checks,failed,version,execution_id,detail,reported_at) VALUES (?,?,?,?,?,?,?,NOW())');
+        $ins->execute([$aid, $ok ? 1 : 0, json_encode($checks), mb_substr(implode(', ', $failed), 0, 255), $version ?: null, $exec !== '' ? $exec : null, $detail ?: null]);
+        $dup = $ins->rowCount() === 0;
+        if (!$dup) {
+            self::touch($aid);
+            db()->prepare('DELETE FROM ai_agent_health WHERE agent_id=? AND id <= (SELECT m FROM (SELECT id AS m FROM ai_agent_health WHERE agent_id=? ORDER BY id DESC LIMIT 1 OFFSET 100) x)')->execute([$aid, $aid]);
+            if (!$prev || (bool)(int)$prev['ok'] !== $ok) self::event($aid, null, $ok ? 'Health report passed: connected and verified' : 'Health report failed: ' . implode(', ', $failed), $ok ? 'log' : 'error', null, null);
+        }
+        return [200, ['ok' => true, 'agent' => $agent['slug'], 'healthy' => $ok, 'failed' => $failed, 'duplicate' => $dup, 'valid_for_seconds' => self::HEALTH_FRESH]];
     }
 
     /** Tasks for the board / history. */
@@ -635,12 +820,34 @@ final class AiAgentService
                                  COALESCE(SUM(status='failed' AND finished_at >= CURDATE()),0) failed_today,
                                  COALESCE(SUM(status='completed' AND finished_at >= NOW() - INTERVAL 7 DAY),0) ok7,
                                  COALESCE(SUM(status='failed' AND finished_at >= NOW() - INTERVAL 7 DAY),0) fail7
-                          FROM ai_agent_tasks")->fetch();
+                          FROM (SELECT t.* FROM ai_agent_tasks t LEFT JOIN conversations c0 ON c0.id=t.conversation_id WHERE 1=1" . self::scopeSql('t', 'c0') . ") ai_agent_tasks")->fetch();
         $out = array_map('intval', ['agents' => $a['total'], 'active' => $a['active'], 'paused' => $a['paused'], 'planned' => $a['planned']] + $t);
         $out['rate7'] = $out['ok7'] + $out['fail7'] ? (int)round($out['ok7'] * 100 / ($out['ok7'] + $out['fail7'])) : null;
         $w = db()->query("SELECT COUNT(DISTINCT agent_id) FROM ai_agent_tasks t JOIN ai_agents a ON a.id=t.agent_id WHERE t.status='running' AND a.status='active'");
         $out['working_agents'] = (int)$w->fetchColumn();
+        // Command Center tasks that have no AI employee task row yet: waiting for an owner, or failed before anyone had them (delivery failed)
+        $out['pending_assignment'] = 0; $out['cmd_failed'] = 0;
+        if (AiTaskCommandService::ready()) {
+            $c = db()->query("SELECT COALESCE(SUM(c.status='queued' AND c.dispatch_status='unrouted'),0) unrouted,
+                                     COALESCE(SUM(c.status='failed'),0) failed, COALESCE(SUM(c.status='failed' AND c.updated_at >= CURDATE()),0) failed_today
+                              FROM ai_task_requests c WHERE NOT EXISTS (SELECT 1 FROM ai_agent_tasks x WHERE x.external_id=c.command_uuid)")->fetch();
+            $out['pending_assignment'] = (int)$c['unrouted']; $out['cmd_failed'] = (int)$c['failed'];
+            $out['failed'] += (int)$c['failed']; $out['failed_today'] += (int)$c['failed_today'];
+        }
         return $out;
+    }
+
+    /** Every number the dashboard cards show, straight from the database, as JSON-ready data (also what the live refresh polls). */
+    public static function stats(): array
+    {
+        $S = self::summary(); $O = self::opsSummary(self::overview());
+        return [
+            'server_time' => time(),
+            'agents' => ['total' => $S['agents'], 'active' => $S['active'], 'enabled' => $O['enabled'], 'connected' => $O['connected'], 'available' => $O['available'], 'busy' => $O['busy'],
+                         'offline' => $O['offline'], 'error' => $O['error'], 'disabled' => $O['disabled']],
+            'tasks' => ['running' => $S['running'], 'completed' => $S['completed'], 'failed' => $S['failed'], 'pending_approvals' => $S['approval'], 'queued' => $S['queued'], 'pending' => $S['pending'],
+                        'pending_assignment' => $S['pending_assignment'], 'completed_today' => $S['completed_today'], 'failed_today' => $S['failed_today']],
+        ];
     }
 
 

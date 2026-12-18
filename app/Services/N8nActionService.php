@@ -21,7 +21,16 @@ class N8nActionService
             . 'text (max 25), value (https URL or phone with country code; empty for QUICK_REPLY)}), channel_id (optional; default number when omitted).',
         'template_status' => 'Fetch templates from Meta (sync) and return their approval status. params: name (optional filter), channel_id (optional).',
         'escalate'        => 'Hand a WhatsApp conversation to a human agent: the AI stops replying in it, the chat is flagged for follow-up in the inbox and the escalation '
-            . 'appears on the AI Employees dashboard. params: conversation_id (required), reason (optional, max 200 chars, shown to the agent).',
+            . 'appears on the AI Employees dashboard. params: conversation_id (required), reason (optional, max 200 chars, shown to the agent), '
+            . 'reason_code (optional: no_answer|customer_asked|complaint|technical|billing|sensitive|low_confidence|other), summary (optional, max 700 chars: what the customer needs and what was already tried). '
+            . 'The handover is recorded, the chat is assigned to an online agent or queued, and the response says which (handover.assignment).',
+        'csr_knowledge'   => 'CSR Agent: search the APPROVED company knowledge. params: query (required: the customer\'s question, any language, max 300 chars), limit (optional 1-5). '
+            . 'Returns found true/false and the entries. Answer only from the entries; when found is false say you do not have the information and escalate.',
+        'csr_context'     => 'CSR Agent: the recent turns of one conversation, whether the AI may reply right now (pause / human takeover), the last AI replies (do not repeat them) '
+            . 'and what was already handled. params: conversation_id (required), limit (optional 1-30, default 12).',
+        'csr_record'      => 'CSR Agent: record how an answer was classified. params: conversation_id, reply_id (required, same id twice = stored once), intent, category '
+            . '(general|complaint|technical|billing|other), language (en|ur|roman_ur|mixed|unknown), outcome (answered|asked_followup|escalated|no_knowledge), confidence (0-100), '
+            . 'knowledge_ids (array), topic (short label, no personal data), note (optional).',
     ];
 
     /** @return array{0:int,1:array} */
@@ -34,6 +43,9 @@ class N8nActionService
                 'create_template' => self::createTemplate($params),
                 'template_status' => self::templateStatus($params),
                 'escalate'        => self::escalate($params),
+                'csr_knowledge'   => self::csrKnowledge($params),
+                'csr_context'     => self::csrContext($params),
+                'csr_record'      => self::csrRecord($params),
                 default           => [422, ['ok' => false, 'error' => "Unknown action: $action", 'actions' => array_keys(self::ACTIONS)]],
             };
         } catch (\InvalidArgumentException $e) {
@@ -42,6 +54,27 @@ class N8nActionService
             log_error('n8n action ' . $action . ' failed: ' . $e->getMessage());
             return [502, ['ok' => false, 'error' => $e->getMessage()]];
         }
+    }
+
+    private static function csrKnowledge(array $p): array
+    {
+        $q = trim((string)($p['query'] ?? ''));
+        if ($q === '') throw new \InvalidArgumentException('query is required');
+        if (!CsrAgentService::ready()) return [503, ['ok' => false, 'error' => 'The CSR knowledge base is not installed (migration 030). Do not guess: tell the customer you will pass it to a colleague and call escalate.']];
+        return [200, ['ok' => true] + CsrAgentService::search($q, (int)($p['limit'] ?? 3))];
+    }
+
+    private static function csrContext(array $p): array
+    {
+        $conv = (int)($p['conversation_id'] ?? 0);
+        if ($conv < 1) throw new \InvalidArgumentException('conversation_id is required');
+        $c = CsrAgentService::context($conv, (int)($p['limit'] ?? 12));
+        return $c === null ? [404, ['ok' => false, 'error' => 'Conversation not found']] : [200, ['ok' => true] + $c];
+    }
+
+    private static function csrRecord(array $p): array
+    {
+        return [200, ['ok' => true] + CsrAgentService::record($p)];
     }
 
     /** The AI hands a conversation to a human (also recorded as an "escalated" event on the CSR agent by N8nService::pauseAi). */
@@ -58,7 +91,14 @@ class N8nActionService
             db()->prepare("UPDATE conversations SET follow_up_at=COALESCE(follow_up_at, NOW()), follow_up_reason=COALESCE(follow_up_reason, ?) WHERE id=?")->execute([mb_substr('AI escalated' . ($reason ? ': ' . $reason : ''), 0, 160), $conv]);
             RealtimePublisher::publish('inbox', ['conversation_id' => $conv, 'event' => 'conversation.escalated']);
         }
-        return [200, ['ok' => true, 'conversation_id' => $conv, 'escalated' => $paused, 'already_with_human' => !$paused]];
+        $handover = null;
+        if ($paused && HandoverService::ready()) {   // the record of who/why/when and the assignment or queue; the pause above already happened and is not affected by a failure here
+            try {
+                $h = HandoverService::record($conv, (string)($p['reason_code'] ?? 'other'), $reason ?: null, isset($p['summary']) ? (string)$p['summary'] : null, 'ai');
+                $handover = ['id' => $h['event_id'], 'assignment' => $h['assignment'], 'agent_assigned' => $h['agent_id'] !== null];
+            } catch (\Throwable $e) { log_error('handover record failed (conv ' . $conv . '): ' . $e->getMessage()); }
+        }
+        return [200, ['ok' => true, 'conversation_id' => $conv, 'escalated' => $paused, 'already_with_human' => !$paused, 'handover' => $handover]];
     }
 
     private static function channels(): array

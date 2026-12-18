@@ -9,6 +9,8 @@ $matchLabels = ['contains' => 'contains', 'exact' => 'is exactly', 'starts_with'
     <div class="sub">Automatic replies are real WhatsApp messages and appear in the chat tagged “Automatic reply”.
       Right now you are <strong><?= $openNow ? 'inside' : 'outside' ?></strong> business hours.</div></div></div>
 
+  <div class="alert alert-light border d-flex justify-content-between align-items-center"><span><i class="fa-solid fa-list-check"></i> <strong>Rules Assistant</strong> — priorities, several phrases per rule, business hours &amp; timezone, a test simulator and a match log.</span><a class="btn btn-sm btn-outline-success" href="<?= url('/automation/rules') ?>">Open Rules Assistant</a></div>
+
   <div class="card mb-3 ai-switch <?= $aiOn ? 'is-on' : 'is-off' ?>"><div class="card-body d-flex flex-wrap align-items-center gap-3">
     <span class="ai-switch-ic"><i class="fa-solid fa-robot"></i></span>
     <div style="flex:1 1 380px;min-width:0">

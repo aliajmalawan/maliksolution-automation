@@ -8,8 +8,8 @@ view('layout/header', ['title' => $title, 'active' => $active, 'styles' => ['css
       <span class="int-logo tone-gold lg"><i class="fa-solid fa-user-astronaut"></i></span>
       <div class="min-w-0">
         <div class="d-flex align-items-center flex-wrap gap-2"><h1>AI Employees</h1>
-          <span class="int-pill pill-<?= $n8nOk ? 'ok' : 'warn' ?> on-dark"><span class="dot"></span><?= $n8nOk ? 'n8n connected' : 'n8n not configured' ?></span></div>
-        <p>Your AI team at work: who is busy, on what, how it is going, and what is waiting for your approval. Updates live.</p>
+          <span class="int-pill pill-<?= $n8nOk ? 'ok' : 'warn' ?> on-dark"><span class="dot"></span><?= $n8nOk ? 'n8n configured' : 'n8n not configured' ?></span></div>
+        <p>Your AI team at work: who is busy, on what, how it is going, and what is waiting for your approval. The numbers refresh by themselves while this tab is open.</p>
       </div>
     </div>
     <div class="ep-hero-actions">

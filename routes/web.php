@@ -1,6 +1,6 @@
 <?php
 use App\Controllers\{AuthController, DashboardController, ChatController, N8nController, ContactController, ChannelController, AgentController, TemplateController,
-    ReportController, AutomationController, LogController, SystemController, ApiController, IntegrationController, AiAgentController};
+    ReportController, AutomationController, LogController, SystemController, ApiController, IntegrationController, AiAgentController, AiTaskCommandController, CsrAgentController, RulesAssistantController, HandoverController};
 use App\Middleware\{AuthMiddleware, PermissionMiddleware};
 
 $auth = [AuthMiddleware::class];
@@ -62,15 +62,40 @@ return [
     ['POST', '/automation/rules',        [AutomationController::class, 'ruleStore'],  $perm('automation.manage')],
     ['POST', '/automation/rules/toggle', [AutomationController::class, 'ruleToggle'], $perm('automation.manage')],
     ['POST', '/automation/rules/delete', [AutomationController::class, 'ruleDelete'], $perm('automation.manage')],
+    ['GET',  '/automation/rules',        [RulesAssistantController::class, 'index'],  $perm('automation.manage')],
+    ['POST', '/automation/rules/save',   [RulesAssistantController::class, 'save'],   $perm('automation.manage')],
+    ['POST', '/automation/rules/channels', [RulesAssistantController::class, 'channels'], $perm('automation.manage')],
+    ['POST', '/automation/rules/enable', [RulesAssistantController::class, 'toggle'], $perm('automation.manage')],
+    ['POST', '/automation/rules/remove', [RulesAssistantController::class, 'delete'], $perm('automation.manage')],
+    ['POST', '/automation/rules/hours',  [RulesAssistantController::class, 'hours'],  $perm('automation.manage')],
+    ['POST', '/automation/rules/test',   [RulesAssistantController::class, 'test'],   $perm('automation.manage')],
 
     // integrations (EduPortal): credentials are write-only; every action needs the credentials permission
     ['GET',  '/integrations',                      [IntegrationController::class, 'index'],               $perm('credentials.manage')],
     // AI Employees (dashboard of the AI team)
     ['GET',  '/ai-employees',          [AiAgentController::class, 'index'],   $perm('reports.view|automation.manage')],
+    ['GET',  '/ai-employees/csr',            [CsrAgentController::class, 'index'],   $perm('automation.manage')],
+    ['POST', '/ai-employees/csr/knowledge',  [CsrAgentController::class, 'save'],    $perm('automation.manage')],
+    ['POST', '/ai-employees/csr/approve',    [CsrAgentController::class, 'approve'], $perm('automation.manage')],
+    ['POST', '/ai-employees/csr/archive',    [CsrAgentController::class, 'archive'], $perm('automation.manage')],
+    ['POST', '/ai-employees/csr/starter',    [CsrAgentController::class, 'starter'], $perm('automation.manage')],
+    ['GET',  '/handover',         [HandoverController::class, 'index'],  $perm('conversations.reply|conversations.assign|agents.monitor')],
+    ['POST', '/handover/claim',   [HandoverController::class, 'claim'],  $perm('conversations.reply')],
+    ['POST', '/handover/resume',  [HandoverController::class, 'resume'], $perm('conversations.reply|agents.monitor|automation.manage')],
+    ['GET',  '/ai-employees/stats',    [AiAgentController::class, 'stats'],   $perm('reports.view|automation.manage')],
     ['GET',  '/ai-employees/view',     [AiAgentController::class, 'show'],    $perm('reports.view|automation.manage')],
     ['GET',  '/ai-employees/task',     [AiAgentController::class, 'task'],    $perm('reports.view|automation.manage')],
     ['GET',  '/ai-employees/department', [AiAgentController::class, 'department'], $perm('reports.view|automation.manage')],
     ['GET',  '/ai-employees/tasks',    [AiAgentController::class, 'tasks'],   $perm('reports.view|automation.manage')],
+    ['POST', '/ai-employees/command',        [AiTaskCommandController::class, 'submit'],    $perm('automation.manage')],
+    ['GET',  '/ai-employees/command-tasks',      [AiTaskCommandController::class, 'board'], $perm('automation.manage')],
+    ['GET',  '/ai-employees/command-tasks/view', [AiTaskCommandController::class, 'show'],  $perm('automation.manage')],
+    ['GET',  '/ai-employees/commands',       [AiTaskCommandController::class, 'list'],      $perm('reports.view|automation.manage')],
+    ['POST', '/ai-employees/command/cancel', [AiTaskCommandController::class, 'cancel'],    $perm('automation.manage')],
+    ['POST', '/ai-employees/command/decide', [AiTaskCommandController::class, 'decide'],    $perm('automation.manage')],
+    ['POST', '/ai-employees/command/assign', [AiTaskCommandController::class, 'assign'],    $perm('automation.manage')],
+    ['POST', '/ai-employees/command/retry',  [AiTaskCommandController::class, 'retry'],     $perm('automation.manage')],
+    ['POST', '/ai-employees/command/submit', [AiTaskCommandController::class, 'sendDraft'], $perm('automation.manage')],
     ['POST', '/ai-employees/install',  [AiAgentController::class, 'install'], $perm('system.manage')],
     ['POST', '/ai-employees/save',     [AiAgentController::class, 'save'],    $perm('automation.manage')],
     ['POST', '/ai-employees/toggle',   [AiAgentController::class, 'toggle'],  $perm('automation.manage')],
@@ -126,6 +151,7 @@ return [
     ['POST', '/api/ai/resume', [ChatController::class, 'resumeAi'], $perm('conversations.reply')],
     ['POST', '/api/n8n/reply', [N8nController::class, 'reply']],   // machine endpoint: Header Auth, no session/CSRF (see index.php)
     ['POST', '/api/n8n/action', [N8nController::class, 'action']],
+    ['GET',  '/api/n8n/command-audio', [AiTaskCommandController::class, 'audio']],  // machine endpoint: short-lived HMAC-signed link, no session
     ['POST', '/api/n8n/agent-task', [N8nController::class, 'agentTask']], // machine endpoint: Header Auth, AI employees report tasks / progress / approvals // machine endpoint: Header Auth, owner/admin actions from n8n (templates, …)
     ['GET',  '/api/templates',     [ChatController::class, 'templates'],     $perm('conversations.reply')],
     ['GET',  '/api/agents',        [ChatController::class, 'agents'],        $perm('conversations.assign')],

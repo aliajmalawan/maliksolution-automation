@@ -1,7 +1,7 @@
 <?php
 namespace App\Controllers;
 
-use App\Services\{AiAgentService, AuditService, N8nService};
+use App\Services\{AiAgentService, AuditService, N8nService, RulesAssistantService};
 
 /** Dashboard → AI Employees: the AI team, live task board, approvals, history and performance. */
 class AiAgentController
@@ -28,6 +28,14 @@ class AiAgentController
         ];
         if (($_SERVER['HTTP_X_PARTIAL'] ?? '') === 'ai-live') { view('ai/_live', $data); return; } // auto-refresh swaps only the live part
         view('ai/index', $data);
+    }
+
+    /** The dashboard numbers as JSON: polled by the live refresh. Same permission as the page; read-only. */
+    public function stats(): void
+    {
+        if (!AiAgentService::ready()) json_out(['ok' => false, 'error' => 'Not set up'], 409);
+        header('Cache-Control: no-store');
+        json_out(['ok' => true, 'stats' => AiAgentService::stats()]);
     }
 
     /** All tasks with search + filters (status, agent, department, dates). Read-only. */
@@ -95,6 +103,12 @@ class AiAgentController
         ]);
     }
 
+    private function backTo(array $a): string
+    {
+        $b = (string)input('back');
+        return $b === 'view' ? '/ai-employees/view?id=' . $a['id'] : ($b === 'rules' ? '/automation/rules' : self::BACK);
+    }
+
     public function install(): void
     {
         if (!can('system.manage')) abort(403); // changes the database schema: Super Admin only
@@ -118,6 +132,14 @@ class AiAgentController
         try { $d = AiAgentService::cleanAgent($_POST, $existing); }
         catch (\InvalidArgumentException $e) { flash('danger', $e->getMessage()); redirect($id ? '/ai-employees/view?id=' . $id : self::BACK); }
         $pdo = db();
+        $rcRes = null;
+        if ($existing && ($existing['source'] ?? '') === 'rules' && input('rules_channels_present') === '1' && can('channels.manage')) {
+            // locked (disabled) boxes are not submitted: keep numbers this user cannot touch as they are
+            $rcRes = RulesAssistantService::assignChannels(array_map('intval', (array)($_POST['rules_channels'] ?? [])), input('confirm_move') === '1', allowed_channel_ids(), input('csr_fallback') === '1');
+            if (!$rcRes['ok']) { flash('danger', $rcRes['error']); redirect('/ai-employees/view?id=' . $id); }
+            foreach ($rcRes['assigned'] as $ci) AuditService::log('rules.channel.assign', 'channel', $ci, 'Rules Assistant assigned');
+            foreach ($rcRes['removed'] as $ci) AuditService::log('rules.channel.remove', 'channel', $ci, 'Rules Assistant removed');
+        }
         // approval callback = an n8n webhook URL (a secret): stored encrypted, never sent back to the browser.
         // A new value replaces it, "remove" clears it, an empty field keeps the saved one.
         try {
@@ -149,7 +171,7 @@ class AiAgentController
         $new = $a['status'] === 'active' ? 'paused' : 'active'; // paused → active, planned → active (activate), active → paused
         if ($new === 'active' && AiAgentService::departmentLocked($a['department'])) {
             flash('danger', "“{$a['name']}” belongs to the {$a['department']} department, which is planned: it cannot be activated until its integrations are built.");
-            redirect((string)input('back') === 'view' ? '/ai-employees/view?id=' . $a['id'] : self::BACK);
+            redirect($this->backTo($a));
         }
         db()->prepare('UPDATE ai_agents SET status=?, updated_at=NOW() WHERE id=?')->execute([$new, $a['id']]);
         AiAgentService::event((int)$a['id'], null, $a['name'] . ($new === 'paused' ? ' was paused' : ($a['status'] === 'planned' ? ' was activated' : ' is back at work')), 'status');
@@ -157,7 +179,7 @@ class AiAgentController
         flash('success', $new === 'paused'
             ? "“{$a['name']}” is paused." . ($a['source'] ? ' Its work is no longer recorded here; the automation itself keeps running under its own settings.' : ' n8n reports for it are refused until you resume it.')
             : ($a['status'] === 'planned' ? "“{$a['name']}” is now active. Send its tasks from n8n with the agent ID “{$a['slug']}”." : "“{$a['name']}” is active again."));
-        redirect((string)input('back') === 'view' ? '/ai-employees/view?id=' . $a['id'] : self::BACK);
+        redirect($this->backTo($a));
     }
 
     public function delete(): void
@@ -177,7 +199,7 @@ class AiAgentController
         if (!AiAgentService::ready()) json_out(['ok' => false, 'error' => 'Not set up'], 409);
         if (!AiAgentService::taskVisible((int)input('id'))) json_out(['ok' => false, 'error' => 'Task not found'], 404);
         $d = (string)input('decision');
-        if (!in_array($d, ['approve', 'reject'], true)) json_out(['ok' => false, 'error' => 'Choose approve or reject'], 422);
+        if (!in_array($d, ['approve', 'reject', 'changes'], true)) json_out(['ok' => false, 'error' => 'Choose approve, reject or changes'], 422);
         $u = auth_user();
         try {
             $r = AiAgentService::decide((int)input('id'), $d, input('note') !== null ? (string)input('note') : null, (int)$u['id'], (string)$u['name']);

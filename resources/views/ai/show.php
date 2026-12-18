@@ -24,6 +24,8 @@ $agentJson = ['id' => (int)$a['id'], 'name' => $a['name'], 'role' => $a['role'],
           <span><i class="fa-solid fa-diagram-project"></i><?= e(ai_platform($a['platform'])) ?></span>
           <?php if ($a['model']): ?><span><i class="fa-solid fa-microchip"></i><?= e($a['model']) ?></span><?php endif; ?>
           <span><i class="fa-solid fa-plug"></i><?= e($cLbl) ?></span>
+          <span title="<?= e($a['ops']['reason']) ?>"><i class="fa-solid fa-signal"></i><?= $a['ops']['enabled'] ? 'Enabled' : 'Not enabled' ?> · <?= e($a['ops']['label']) ?></span>
+          <span><i class="fa-solid fa-list-check"></i><?= (int)$a['ops']['assigned'] ?> assigned · <?= (int)$a['ops']['completed'] ?> completed · <?= (int)$a['ops']['failed'] ?> failed</span>
           <span><i class="fa-regular fa-clock"></i>Last active <?= e(ai_ago($a['last_active'])) ?></span>
         </div>
       </div>
@@ -39,6 +41,7 @@ $agentJson = ['id' => (int)$a['id'], 'name' => $a['name'], 'role' => $a['role'],
         <form method="post" action="<?= url('/ai-employees/toggle') ?>" class="m-0"<?= $a['status'] === 'planned' ? ' data-confirm-title="Activate ' . e($a['name']) . '?" data-confirm-ok="Activate" data-confirm="Only do this once its n8n workflow is ready. It will then count as an active agent and n8n can report its tasks."' : '' ?>><?= csrf_field() ?><input type="hidden" name="id" value="<?= (int)$a['id'] ?>"><input type="hidden" name="back" value="view">
           <button class="btn btn-hero <?= $tg[2] ?>"><i class="fa-solid <?= $tg[1] ?>"></i> <?= $tg[0] ?></button></form>
         <?php endif; ?>
+        <?php if (($a['source'] ?? '') === 'n8n_reply' && can('automation.manage')): ?><a class="btn btn-hero" href="<?= url('/ai-employees/csr') ?>"><i class="fa-solid fa-book-open"></i> Knowledge</a><?php endif; ?>
         <?php if (!$a['source']): ?>
         <form method="post" action="<?= url('/ai-employees/delete') ?>" class="m-0" data-confirm="<?= e($a['name']) ?> and its whole task history are removed." data-confirm-title="Remove AI employee?" data-confirm-ok="Remove"><?= csrf_field() ?><input type="hidden" name="id" value="<?= (int)$a['id'] ?>">
           <button class="btn btn-hero" aria-label="Remove"><i class="fa-regular fa-trash-can"></i></button></form>
@@ -46,6 +49,24 @@ $agentJson = ['id' => (int)$a['id'], 'name' => $a['name'], 'role' => $a['role'],
       <?php endif; ?>
     </div>
   </section>
+
+  <?php if (($a['source'] ?? '') === 'rules' && \App\Services\RulesAssistantService::agent()): $ready = \App\Services\RulesAssistantService::readiness(); $chList = \App\Services\RulesAssistantService::channels(); $agent = \App\Services\RulesAssistantService::agent(); $backTo = 'view'; include dirname(__DIR__) . '/automation/_assignment.php'; endif; ?>
+  <?php if (empty($a['source']) && ($a['platform'] ?? '') !== 'builtin'): $hh = \App\Services\AiAgentService::latestHealth((int)$a['id']); $hreq = \App\Services\AiAgentService::healthRequired($a); ?>
+  <section class="ai-board-card mb-3" aria-labelledby="hRep"><h2 id="hRep">Health report</h2>
+    <?php if (!$hh): ?><p class="small mb-2"><strong>No health report received yet.</strong> <?= $hreq ? 'This agent is shown as Connected only after n8n sends a verified, passing report.' : 'Optional for this agent.' ?></p>
+    <?php else: $hc = json_decode((string)$hh['checks'], true) ?: []; ?>
+      <p class="small mb-2"><span class="badge <?= (int)$hh['ok'] ? 'text-bg-success' : 'text-bg-danger' ?>"><?= (int)$hh['ok'] ? 'Passing' : 'Failing' ?></span>
+        last report <?= e(fmt_datetime($hh['reported_at'])) ?><?= $hh['version'] ? ' · workflow ' . e($hh['version']) : '' ?><?= $hh['execution_id'] ? ' · execution ' . e($hh['execution_id']) : '' ?></p>
+      <ul class="list-unstyled small mb-2"><?php foreach ($hc as $ck => $okv): $lbl = \App\Services\AiAgentService::HEALTH_CHECKS[$ck] ?? \App\Services\AiAgentService::HEALTH_SERVER_CHECKS[$ck] ?? $ck; ?>
+        <li><?= $okv ? '✅' : '❌' ?> <?= e($lbl) ?><?= isset(\App\Services\AiAgentService::HEALTH_SERVER_CHECKS[$ck]) ? ' <span class="text-muted">(checked by the server)</span>' : '' ?></li><?php endforeach; ?></ul>
+      <?php if ($hh['detail']): ?><p class="small text-muted mb-2"><?= e($hh['detail']) ?></p><?php endif; ?>
+    <?php endif; ?>
+    <details class="small"><summary>What n8n must send (every 15–60 minutes, valid for 6 hours)</summary>
+      <pre class="mb-0"><?= e(json_encode(['agent' => $a['slug'], 'action' => 'health', 'agent_id' => (int)$a['id'], 'execution_id' => '{{ $execution.id }}', 'version' => 'v1',
+        'checks' => ['workflow_active' => true, 'whatsapp_mapped' => true, 'takeover_respected' => true, 'duplicate_guard' => true, 'callback_ok' => true]], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)) ?></pre>
+      <div class="text-muted">Send it to the same URL and with the same header as task reports. Only an explicit <code>true</code> counts. The server also checks the agent id, that the agent is on, and that a number is set to AI mode.</div></details>
+  </section>
+  <?php endif; ?>
 
   <div class="ep-kpis ai-kpis">
     <div class="ep-kpi"><span class="ic navy"><i class="fa-solid fa-list-check"></i></span><div><b><?= $s['today'] ?></b><span>Tasks today</span></div></div>

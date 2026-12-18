@@ -1783,7 +1783,11 @@ $test(37, 'EduPortal webhook receiver: HMAC + timestamp verified, replays and du
     t_ok((string)$one("SELECT status FROM external_webhook_events WHERE event_id='evt_hook00000040'") === 'processed' && (int)$one("SELECT COUNT(*) FROM external_leads WHERE external_id='7002'") === 1, 'after the cause is fixed, Retry failed events processes it');
 
     // nothing was sent to customers; no secrets leaked; permissions; disconnect
-    t_ok((int)$one('SELECT COUNT(*) FROM messages') === $msgs0 && (int)$one('SELECT COUNT(*) FROM conversations') === $conv0, 'no message and no conversation was created by any webhook (nothing for the AI to answer)');
+    $diag = '';   // diagnostics only when this fails: which rows appeared, so a rare failure can be traced to its source instead of guessed at
+    if ((int)$one('SELECT COUNT(*) FROM messages') !== $msgs0 || (int)$one('SELECT COUNT(*) FROM conversations') !== $conv0) {
+        $diag = ' [new rows: ' . json_encode($pdo->query('SELECT id, conversation_id, direction, wamid, LEFT(message_body,40) AS body, created_at FROM messages ORDER BY id DESC LIMIT 5')->fetchAll()) . '; pending webhook events: ' . json_encode($pdo->query("SELECT id, event_type, processing_status, retry_count, next_attempt_at FROM webhook_events WHERE processing_status<>'processed'")->fetchAll()) . ']';
+    }
+    t_ok((int)$one('SELECT COUNT(*) FROM messages') === $msgs0 && (int)$one('SELECT COUNT(*) FROM conversations') === $conv0, 'no message and no conversation was created by any webhook (nothing for the AI to answer)' . $diag);
     $leak = json_encode($pdo->query('SELECT * FROM api_logs')->fetchAll(PDO::FETCH_ASSOC)) . json_encode($pdo->query('SELECT * FROM audit_logs')->fetchAll(PDO::FETCH_ASSOC)) . json_encode($pdo->query('SELECT * FROM external_webhook_events')->fetchAll(PDO::FETCH_ASSOC)) . $app->get('/integrations/eduportal')['body'] . $app->get('/logs/api?endpoint=webhooks')['body'];
     t_ok(!str_contains($leak, $secret) && !str_contains($leak, hash_hmac('sha256', $now . '.' . $b, $secret)) && (int)$one("SELECT COUNT(*) FROM api_logs WHERE endpoint='webhooks/eduportal' AND direction='in'") >= 10, 'the secret and signatures appear in no log, audit entry, stored event or page; requests are listed in API Logs');
     $makeAgent('Hook Agent', 'agent37@acceptance.test', [$CH[1]['id']]);
@@ -2456,7 +2460,7 @@ $test(46, 'AI Employees: n8n reports tasks, hand-offs and approvals; WhatsApp AI
     // pages
     $cmd = $app->api('/ai-employees/command', ['instruction' => 'Prepare next week’s campaign plan']);
     t_ok($cmd['code'] === 200 && ($cmd['json']['command']['status'] ?? '') === 'queued'
-        && (int)$one("SELECT COUNT(*) FROM ai_task_commands WHERE instruction='Prepare next week’s campaign plan' AND status='queued'") === 1,
+        && (int)$one("SELECT COUNT(*) FROM ai_task_requests WHERE instruction='Prepare next week’s campaign plan' AND status='queued'") === 1,
         'the Command Center queues a text instruction for the future orchestrator');
     $recent = $app->json('/ai-employees/commands');
     t_ok(($recent['ok'] ?? false) === true && count($recent['commands'] ?? []) >= 1
@@ -2469,7 +2473,7 @@ $test(46, 'AI Employees: n8n reports tasks, hand-offs and approvals; WhatsApp AI
         'headers' => ['X-CSRF-Token: ' . $app->token(), 'Accept: application/json'],
     ]);
     t_ok($voice['code'] === 200 && ($voice['json']['command']['input_type'] ?? '') === 'voice'
-        && (int)$one("SELECT COUNT(*) FROM ai_task_commands WHERE input_type='voice' AND audio_path IS NOT NULL AND status='queued'") === 1,
+        && (int)$one("SELECT COUNT(*) FROM ai_task_requests WHERE input_type='voice' AND audio_path IS NOT NULL AND status='queued'") === 1,
         'a recorded voice instruction uploads to private storage and queues as a voice task');
     $pg = $app->get('/ai-employees');
     t_ok($pg['code'] === 200 && str_contains($pg['body'], 'Test Planner') && str_contains($pg['body'], 'Plan next week') && str_contains($pg['body'], 'CSR Agent'), 'the AI Employees dashboard lists the team and the task board');
@@ -2612,7 +2616,8 @@ $test(46, 'AI Employees: n8n reports tasks, hand-offs and approvals; WhatsApp AI
 // ---------------------------------------------------------------------------------------------------- TEST 47
 $test(47, 'Social Media AI department is planned only: departments, locked agents, empty calendar/account tables, read-only page, no connecting / publishing / DMs', 'auto', function () use ($app, $appBase, $tmp, $one, $all, $pdo, $n8nSecret, $run, $php) {
     $depts = $all('SELECT slug,name,requires FROM ai_departments ORDER BY sort');
-    t_ok(array_column($depts, 'slug') === ['customer-support', 'sales', 'marketing', 'social-media', 'engineering'] && $depts[3]['requires'] === 'social_media', 'the AI departments are installed; Social Media requires the social media integration');
+    t_ok(array_column($depts, 'slug') === ['customer-support', 'technical-support', 'sales', 'marketing', 'social-media', 'engineering', 'general-administration'] && $depts[4]['requires'] === 'social_media' && count(array_filter($depts, fn($d) => $d['requires'] !== null)) === 1, 'the seven AI departments are installed (migration 019 five + 029 Technical Support and General Administration); only Social Media requires an integration');
+    t_ok((int)$one("SELECT COUNT(*) FROM ai_agents WHERE department IN ('Technical Support','General Administration')") === 0, 'the two new departments start with no AI employees: nothing is invented, and tasks for them wait in Pending assignment until someone with matching capabilities is hired');
     t_ok((int)$one('SELECT COUNT(*) FROM social_accounts') === 0 && (int)$one('SELECT COUNT(*) FROM social_posts') === 0
         && !$one("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='social_accounts' AND COLUMN_NAME LIKE '%token%'"), 'the future account and calendar tables exist, are empty, and have no token column');
     $sm = $all("SELECT slug,status FROM ai_agents WHERE department='Social Media' ORDER BY sort");

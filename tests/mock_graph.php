@@ -46,8 +46,7 @@ if (($seg[0] ?? '') === '__control') {
     }
     if ($act === 'edu_leads') { file_put_contents($stateDir . '/edu_leads.json', json_encode($json)); @unlink($stateDir . '/edu_log.jsonl'); @unlink($stateDir . '/edu_idem.json'); @unlink($stateDir . '/edu_mode.json'); reply(200, ['ok' => true]); }
     if ($act === 'edu_mode') { file_put_contents($stateDir . '/edu_mode.json', json_encode($json)); reply(200, ['ok' => true]); }
-    if ($act === 'edu_log') { reply(200, is_file($stateDir . '/edu_log.jsonl') ? array_map('json_decode', array_filter(explode("
-", file_get_contents($stateDir . '/edu_log.jsonl')))) : []); }
+    if ($act === 'edu_log') { reply(200, is_file($stateDir . '/edu_log.jsonl') ? array_map('json_decode', array_filter(explode("\n", file_get_contents($stateDir . '/edu_log.jsonl')))) : []); }
     reply(404, ['error' => 'unknown control action']);
 }
 

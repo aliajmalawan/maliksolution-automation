@@ -1,0 +1,21 @@
+// Unit test for the dashboard live indicator logic (public/assets/js/ai-live-state.js). Run: node tests/ai_live_state.js
+const assert = require('assert');
+const L = require('../public/assets/js/ai-live-state.js');
+let pass = 0, fail = 0;
+const t = (c, m) => { if (c) pass++; else { fail++; console.log('FAIL: ' + m); } };
+const I = 15000, T0 = Date.UTC(2026, 0, 1, 12, 0, 0);
+t(L.liveState({ now: T0, lastOk: null, interval: I, hidden: false }) === 'wait', 'no successful refresh yet → wait (never "live")');
+t(L.liveState({ now: T0 + 1000, lastOk: T0, interval: I, hidden: false }) === 'live', 'fresh refresh → live');
+t(L.liveState({ now: T0 + I * 2, lastOk: T0, interval: I, hidden: false }) === 'live', 'one or two missed ticks are still live');
+t(L.liveState({ now: T0 + I * 2.5 + 2001, lastOk: T0, interval: I, hidden: false }) === 'stale', 'no success for > 2.5 intervals → stale');
+t(L.liveState({ now: T0 + 999999, lastOk: T0, interval: I, hidden: true }) === 'paused', 'hidden tab → paused, never stale or live');
+t(L.liveState({ now: T0, lastOk: null, interval: I, hidden: true }) === 'paused', 'hidden tab and nothing loaded → paused');
+t(/^Live · updated \d\d:\d\d:\d\d · refreshes every 15 s$/.test(L.liveText('live', T0, I)), 'live text shows the last update time and the real interval');
+t(/^Not updating — last successful update \d\d:\d\d:\d\d/.test(L.liveText('stale', T0, I)), 'stale text says it is NOT updating and when it last did');
+t(/^Paused/.test(L.liveText('paused', T0, I)) && /none yet/.test(L.liveText('paused', null, I)), 'paused text, also with no update yet');
+t(L.liveText('wait', null, I) === 'Connecting…' && !/Live/.test(L.liveText('wait', null, I)), 'wait text never says Live');
+const v = L.kpiValues({ agents: { total: 9, active: 7, available: 3, busy: 2 }, tasks: { running: 1, completed: 5, failed: 2, pending_approvals: 4, pending: 6 } });
+t(v.total === 9 && v.active === 7 && v.available === 3 && v.busy === 2 && v.running === 1 && v.completed === 5 && v.failed === 2 && v.approvals === 4 && v.pending === 6, 'stats → card values mapping covers all nine cards');
+t(Object.values(L.kpiValues({})).every(x => x === undefined), 'an empty response maps to undefined (the page then keeps the old numbers instead of showing zeros)');
+console.log((fail ? 'FAIL' : 'PASS') + ': ' + pass + ' checks passed, ' + fail + ' failed');
+process.exit(fail ? 1 : 0);

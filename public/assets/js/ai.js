@@ -30,24 +30,52 @@
     });
   }
 
-  // ---------- live refresh (only the #aiLive part; paused while a dialog is open or the tab is hidden) ----------
+  // ---------- live refresh: App.realtime (AJAX polling, pauses with the tab) ----------
+  // Each tick: 1) GET /ai-employees/stats (cheap, always applied to the numbers), 2) swap the #aiLive partial unless the user is busy.
+  // The indicator only says "Live" while a refresh really succeeded recently; failures turn it into "Not updating".
   const live = document.getElementById('aiLive');
-  if (live) {
+  if (live && window.App && App.realtime) {
     const every = +live.dataset.refresh || 15000;
-    const busy = () => document.hidden || document.body.dataset.commandBusy === 'true' || document.querySelector('.modal.show, .offcanvas.show')
+    const L = window.AiLive;
+    let lastOk = null;
+    const busy = () => document.body.dataset.commandBusy === 'true' || document.body.dataset.commandDraft === 'true' || document.querySelector('.modal.show, .offcanvas.show')
       || (document.activeElement && live.contains(document.activeElement) && document.activeElement.matches('input, select, textarea'));
-    setInterval(async () => {
-      if (busy()) return;
-      try {
-        const r = await fetch(location.href, { headers: { 'X-Partial': 'ai-live', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'same-origin', cache: 'no-store' });
-        if (!r.ok || busy()) return;
-        const html = await r.text();
-        if (html.includes('id="aiChart"') || html.includes('ai-team')) {
+    const paint = () => {
+      const bar = live.querySelector('[data-live-status]'); if (!bar || !L) return;
+      const st = L.liveState({ now: Date.now(), lastOk, interval: every, hidden: document.hidden || (lastOk != null && busy()) });
+      bar.className = 'ai-live-bar is-' + st;
+      const t = bar.querySelector('[data-live-text]'); if (t) t.textContent = L.liveText(st, lastOk, every);
+    };
+    const applyStats = s => {
+      if (!L || !s) return;
+      const v = L.kpiValues(s);
+      Object.keys(v).forEach(k => { const b = live.querySelector('[data-kpi="' + k + '"] b'); if (b && v[k] != null) b.textContent = Number(v[k]).toLocaleString(); });
+      Object.keys(s.agents || {}).forEach(k => { const c = live.querySelector('[data-ops-count="' + k + '"] b'); if (c) { c.textContent = s.agents[k]; c.parentElement.classList.toggle('is-zero', !s.agents[k]); } });
+    };
+    App.realtime.watch('ai-employees', {
+      interval: every,
+      fetch: async () => {
+        const st = await App.api('/ai-employees/stats', { quiet: true });          // throws when the server/session fails → onData is skipped → indicator goes stale
+        if (!st || st.ok !== true) throw new Error('stats failed');
+        let html = null;
+        if (!busy()) {
+          const r = await fetch(location.href, { headers: { 'X-Partial': 'ai-live', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'same-origin', cache: 'no-store' });
+          if (r.ok) html = await r.text();
+        }
+        return { st, html };
+      },
+      onData: ({ st, html }) => {
+        if (html && !busy() && (html.includes('id="aiChart"') || html.includes('ai-team'))) {
           const y = window.scrollY; live.innerHTML = html; window.scrollTo(0, y); chart = null; drawChart(); applyEvFilter(); applyAgentFilter(true);
           window.dispatchEvent(new CustomEvent('ai-live-refreshed'));
-        }
-      } catch (_) { /* offline for a moment: try again next tick */ }
-    }, every);
+        } else applyStats(st.stats);
+        lastOk = Date.now(); paint();
+      },
+    });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) App.realtime.poke('ai-employees'); paint(); });
+    setInterval(paint, 5000);   // re-evaluates freshness even when every fetch fails
+    window.addEventListener('ai-live-refreshed', paint);
+    paint();
   }
 
   // ---------- AI employee search + filters (kept across live refreshes) ----------
@@ -176,6 +204,7 @@
       $('#aiAgentSub').textContent = edit ? 'Update the profile, model and wiring' : 'Give it a name, a role and clear responsibilities';
       $('#aiSave span').textContent = edit ? 'Save changes' : 'Add to the team';
       $('#aiPresets').classList.toggle('d-none', edit);
+      { const rc = $('#aiRulesCh'); if (rc) { rc.classList.add('d-none'); rc.querySelectorAll('input').forEach(i => { i.disabled = true; if (i.classList.contains('rc-box')) i.checked = false; }); } }
       form.platform.disabled = false; form.status.querySelector('[value=planned]').disabled = false;
       form.callback_url.placeholder = 'https://your-n8n/webhook/…'; $('#aiCbClearWrap').classList.add('d-none');
       if (edit) {
@@ -184,6 +213,7 @@
         // the callback URL is a secret: the page only knows whether one is saved
         form.callback_url.placeholder = a.has_callback ? '•••••••• saved — leave empty to keep it' : 'https://your-n8n/webhook/…';
         $('#aiCbClearWrap').classList.toggle('d-none', !a.has_callback);
+        if (a.source === 'rules') { const rc = $('#aiRulesCh'); if (rc) { rc.classList.remove('d-none'); rc.querySelectorAll('input').forEach(i => { i.disabled = false; if (i.classList.contains('rc-box')) { i.checked = i.dataset.assigned === '1'; i.disabled = i.dataset.lock === '1' || (i.dataset.inactive === '1' && i.dataset.assigned !== '1'); } }); } }
         if (a.source) form.platform.disabled = true; // built-in wiring cannot change
         form.status.querySelector('[value=planned]').disabled = !!a.source; // a built-in agent is already working
       }

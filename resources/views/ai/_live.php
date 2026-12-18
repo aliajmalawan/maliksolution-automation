@@ -10,15 +10,27 @@ $cols = [
 ];
 ?>
 <?php $S = $summary; $n = fn(int $v) => number_format($v); ?>
-<?php view('ai/_command_center', ['manage' => $manage]); ?>
+<?php view('ai/_command_center', ['manage' => $manage, 'agents' => $agents, 'departments' => $departments]); ?>
 
+<?php $O = \App\Services\AiAgentService::opsSummary($agents); $now = time(); ?>
+<div class="ai-live-bar" data-live-status data-server-time="<?= $now ?>" role="status" aria-live="off"><span class="ai-live-dot" aria-hidden="true"></span><span data-live-text>Data as of <?= e(date('H:i:s', $now)) ?> · refreshing…</span></div>
 <div class="ep-kpis ai-kpis" aria-label="AI Employees overview">
-  <div class="ep-kpi ai-kpi"><span class="ic navy"><i class="fa-solid fa-robot"></i></span><div><b><?= $n($S['agents']) ?></b><span>Total AI agents</span><em><?= $S['planned'] ?> planned · <?= $S['paused'] ?> paused</em></div></div>
-  <div class="ep-kpi ai-kpi"><span class="ic green"><i class="fa-solid fa-user-check"></i></span><div><b><?= $n($S['active']) ?></b><span>Active agents</span><em><?= $S['working_agents'] ?> working right now</em></div></div>
-  <div class="ep-kpi ai-kpi"><span class="ic <?= $S['running'] ? 'blue' : 'navy' ?>"><i class="fa-solid fa-bolt"></i></span><div><b><?= $n($S['running']) ?></b><span>Running tasks</span><em><?= $S['running'] ? 'In progress now' : 'Nothing running' ?></em></div></div>
-  <div class="ep-kpi ai-kpi"><span class="ic green"><i class="fa-solid fa-circle-check"></i></span><div><b><?= $n($S['completed']) ?></b><span>Completed tasks</span><em><?= $n($S['completed_today']) ?> today<?= $S['rate7'] !== null ? ' · ' . $S['rate7'] . '% success (7 d)' : '' ?></em></div></div>
-  <div class="ep-kpi ai-kpi"><span class="ic <?= $S['approval'] ? 'gold' : 'navy' ?>"><i class="fa-solid fa-hourglass-half"></i></span><div><b><?= $n($S['pending']) ?></b><span>Pending tasks</span><em><?= $n($S['queued']) ?> queued · <?= $n($S['approval']) ?> to approve</em></div></div>
-  <div class="ep-kpi ai-kpi"><span class="ic <?= $S['failed'] ? 'red' : 'navy' ?>"><i class="fa-solid fa-triangle-exclamation"></i></span><div><b<?= $S['failed'] ? ' class="text-danger"' : '' ?>><?= $n($S['failed']) ?></b><span>Failed tasks</span><em><?= $n($S['failed_today']) ?> today</em></div></div>
+  <div class="ep-kpi ai-kpi" data-kpi="total"><span class="ic navy"><i class="fa-solid fa-robot"></i></span><div><b><?= $n($S['agents']) ?></b><span>Total AI agents</span><em><?= $S['planned'] ?> planned · <?= $S['paused'] ?> paused</em></div></div>
+  <div class="ep-kpi ai-kpi" data-kpi="active"><span class="ic green"><i class="fa-solid fa-user-check"></i></span><div><b><?= $n($S['active']) ?></b><span>Active agents</span><em>switched on · <?= $S['working_agents'] ?> working now</em></div></div>
+  <div class="ep-kpi ai-kpi" data-kpi="available"><span class="ic green"><i class="fa-solid fa-circle-check"></i></span><div><b><?= $n($O['available']) ?></b><span>Available agents</span><em>free to take work</em></div></div>
+  <div class="ep-kpi ai-kpi" data-kpi="busy"><span class="ic <?= $O['busy'] ? 'blue' : 'navy' ?>"><i class="fa-solid fa-gears"></i></span><div><b><?= $n($O['busy']) ?></b><span>Busy agents</span><em>running or awaiting approval</em></div></div>
+  <div class="ep-kpi ai-kpi" data-kpi="running"><span class="ic <?= $S['running'] ? 'blue' : 'navy' ?>"><i class="fa-solid fa-bolt"></i></span><div><b><?= $n($S['running']) ?></b><span>Running tasks</span><em><?= $S['running'] ? 'In progress now' : 'Nothing running' ?></em></div></div>
+  <div class="ep-kpi ai-kpi" data-kpi="completed"><span class="ic green"><i class="fa-solid fa-circle-check"></i></span><div><b><?= $n($S['completed']) ?></b><span>Completed tasks</span><em><?= $n($S['completed_today']) ?> today<?= $S['rate7'] !== null ? ' · ' . $S['rate7'] . '% success (7 d)' : '' ?></em></div></div>
+  <div class="ep-kpi ai-kpi" data-kpi="failed"><span class="ic <?= $S['failed'] ? 'red' : 'navy' ?>"><i class="fa-solid fa-triangle-exclamation"></i></span><div><b<?= $S['failed'] ? ' class="text-danger"' : '' ?>><?= $n($S['failed']) ?></b><span>Failed tasks</span><em><?= $n($S['failed_today']) ?> today<?= $S['cmd_failed'] ? ' · ' . $n($S['cmd_failed']) . ' not delivered' : '' ?></em></div></div>
+  <div class="ep-kpi ai-kpi" data-kpi="approvals"><span class="ic <?= $S['approval'] ? 'gold' : 'navy' ?>"><i class="fa-solid fa-user-clock"></i></span><div><b><?= $n($S['approval']) ?></b><span>Pending approvals</span><em><?= $S['approval'] ? 'waiting for a person' : 'none waiting' ?></em></div></div>
+  <div class="ep-kpi ai-kpi" data-kpi="pending"><span class="ic navy"><i class="fa-solid fa-hourglass-half"></i></span><div><b><?= $n($S['pending']) ?></b><span>Pending tasks</span><em><?= $n($S['queued']) ?> queued · <?= $n($S['approval']) ?> to approve<?= $S['pending_assignment'] ? ' · ' . $n($S['pending_assignment']) . ' unassigned' : '' ?></em></div></div>
+</div>
+<div class="ai-ops-strip" role="group" aria-label="Agent availability" id="aiOpsStrip">
+  <span class="ai-ops-title">Agent availability</span>
+  <?php foreach ([['enabled', 'Enabled', 'switched on'], ['connected', 'Connected', 'link confirmed'], ['available', 'Available', 'free to take work'], ['busy', 'Busy', 'running / awaiting approval'], ['offline', 'Offline', 'no link'], ['error', 'Error', 'misconfigured or last task failed'], ['disabled', 'Disabled', 'planned or paused']] as [$k, $l, $h]): ?>
+    <span class="ai-ops-chip ops-<?= $k ?><?= $O[$k] ? '' : ' is-zero' ?>" data-ops-count="<?= $k ?>" title="<?= e($h) ?>"><b><?= (int)$O[$k] ?></b> <?= e($l) ?></span>
+  <?php endforeach; ?>
+  <small class="ai-ops-note">“Connected” needs proof: a report from the agent within 24 h, or (built-in agents) a configured integration. Switched on is not the same as connected.</small>
 </div>
 
 <!-- departments -->
@@ -70,7 +82,7 @@ $chips = ['' => ['All', count($agents)], 'working' => ['Working', $stateCount['w
 <?php endif; ?>
 
 <!-- task board -->
-<div class="int-section-title mt-4"><span>Task board</span><small class="ai-live-tag"><span class="ai-live-dot"></span>Live</small><a class="ai-section-link" href="<?= url('/ai-employees/tasks') ?>">Search all tasks <i class="fa-solid fa-arrow-right"></i></a></div>
+<div class="int-section-title mt-4"><span>Task board</span><a class="ai-section-link" href="<?= url('/ai-employees/tasks') ?>">Search all tasks <i class="fa-solid fa-arrow-right"></i></a></div>
 <div class="ai-board">
   <?php foreach ($cols as $k => [$lbl, $ic, $tone, $n]): $items = $board[$k]; ?>
   <section class="ai-col tone-<?= $tone ?>" aria-label="<?= e($lbl) ?>">
@@ -89,7 +101,7 @@ $groups = ['all' => ['All', null], 'received' => ['Received', ['received']], 'st
 $kindCount = array_count_values(array_column($events, 'kind'));
 ?>
 <!-- activity -->
-<div class="int-section-title mt-4"><span>Agent activity</span><small class="ai-live-tag"><span class="ai-live-dot"></span>Live</small></div>
+<div class="int-section-title mt-4"><span>Agent activity</span></div>
 <div class="card ep-card ai-activity">
   <div class="card-header ep-ch">
     <span class="ep-ch-ic"><i class="fa-solid fa-wave-square"></i></span>

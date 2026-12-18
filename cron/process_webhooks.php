@@ -32,6 +32,8 @@ try {
     echo "processed $done event(s); still waiting/retrying: {$c['pending']}; failed: {$c['failed']}\n";
     $n8n = App\Services\N8nService::dispatchDue(100);   // no-op unless N8N_WEBHOOK_URL / N8N_WEBHOOK_SECRET are set
     if ($n8n) echo "delivered $n8n n8n event(s)\n";
+    try { $aic = App\Services\AiTaskCommandService::dispatchDue(20); if ($aic) echo "sent $aic AI task command(s) to n8n\n"; }   // Command Center queue; no-op until migration 027 + N8N_AI_TASKS_WEBHOOK_URL
+    catch (Throwable $e) { log_error('ai task commands: ' . $e->getMessage()); }
     try { $edu = App\Services\EduPortalService::autoRun(); if ($edu) echo "synced $edu EduPortal lead(s)\n"; } catch (Throwable $e) { log_error('eduportal auto sync: ' . $e->getMessage()); } // no-op unless EduPortal Auto Sync is on
     try { $hooks = App\Services\EduPortalWebhookService::processPending(100); if ($hooks) echo "processed $hooks EduPortal webhook event(s)
 "; }   // stored EduPortal webhook events (lead.created …); sends no messages
