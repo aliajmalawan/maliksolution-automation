@@ -124,12 +124,36 @@ class ChatController
     {
         $channelId = (int)input('channel_id');
         $this->assertChannel($channelId);
-        $st = db()->prepare('SELECT DISTINCT u.id,u.name FROM users u JOIN roles r ON r.id=u.role_id LEFT JOIN agent_channels ac ON ac.user_id=u.id
-                             WHERE u.status="active" AND r.name IN (' . \App\Models\Permissions::sqlRoles('conversations.reply') . ')
-                               AND (r.name IN ("super_admin","admin") OR ac.channel_id=?) ORDER BY u.name');
-        $st->execute([$channelId]);
+        // id + name as before; presence / open_chats / unread_chats / available are additive (the same agents, the same rule)
         $teams = db()->query('SELECT id,name FROM teams ORDER BY name')->fetchAll();
-        json_out(['ok' => true, 'items' => $st->fetchAll(), 'teams' => $teams]);
+        json_out(['ok' => true, 'items' => \App\Services\SupportAssignmentService::eligibleAgents($channelId), 'teams' => $teams]);
+    }
+
+    /** Queue size + per-agent workload for the conversations the caller may see. */
+    public function workload(): void
+    {
+        $ch = (int)input('channel_id', 0);
+        if ($ch) $this->assertChannel($ch);
+        json_out(['ok' => true] + \App\Services\SupportAssignmentService::workload($ch));
+    }
+
+    /** Take an unassigned chat for yourself (race-safe; 409 when someone else got it first). */
+    public function claim(): void
+    {
+        $conv = $this->conv();
+        $r = \App\Services\SupportAssignmentService::claim($conv, (int)auth_user()['id']);
+        if (!$r['ok']) json_out(['ok' => false, 'error' => $r['error'], 'owner' => $r['owner'] ?? null], $r['status']);
+        $this->systemNote((int)$conv['id'], 'took this conversation from the queue');
+        AuditService::log('conversation.claim', 'conversation', (int)$conv['id'], 'self-assigned from the unassigned queue');
+        \App\Services\RealtimePublisher::publish('inbox', ['conversation_id' => (int)$conv['id'], 'channel_id' => (int)$conv['channel_id']]);
+        json_out(['ok' => true]);
+    }
+
+    /** Who held this conversation and when (only for conversations the caller may open). */
+    public function assignments(): void
+    {
+        $conv = $this->conv();
+        json_out(['ok' => true, 'items' => \App\Services\SupportAssignmentService::history((int)$conv['id'])]);
     }
 
     // ---- sending --------------------------------------------------------------
@@ -249,11 +273,10 @@ class ChatController
         if ($agentId !== $none) {
             $agentId = ($agentId === null || $agentId === '' || $agentId === 'none') ? null : (int)$agentId;
             if ($agentId !== null) {
-                $st = db()->prepare('SELECT 1 FROM users u JOIN roles r ON r.id=u.role_id LEFT JOIN agent_channels ac ON ac.user_id=u.id AND ac.channel_id=?
-                                     WHERE u.id=? AND u.status="active" AND r.name IN (' . \App\Models\Permissions::sqlRoles('conversations.reply') . ')
-                                       AND (r.name IN ("super_admin","admin") OR ac.channel_id IS NOT NULL)');
-                $st->execute([$conv['channel_id'], $agentId]);
-                if (!$st->fetchColumn()) json_out(['ok' => false, 'error' => 'That agent cannot access this number'], 422);
+                if (!\App\Services\SupportAssignmentService::canTake($agentId, (int)$conv['channel_id'])) json_out(['ok' => false, 'error' => 'That agent cannot access this number'], 422);
+                if ((int)($conv['agent_id'] ?? 0) === $agentId) json_out(['ok' => true, 'unchanged' => true]);   // already theirs: no duplicate history, note or audit row (a team change in the same call was applied above)
+            } elseif (empty($conv['agent_id'])) {
+                json_out(['ok' => true, 'unchanged' => true]);   // already unassigned
             }
             $transfer = $agentId !== null && !empty($conv['agent_id']) && (int)$conv['agent_id'] !== $agentId; // handed from one agent to another
             ConversationService::assign((int)$conv['id'], $agentId, (int)auth_user()['id']);

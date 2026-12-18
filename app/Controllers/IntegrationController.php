@@ -292,9 +292,12 @@ class IntegrationController
     public function handover(): void
     {
         $contactId = (int)input('contact_id');
-        $st = db()->prepare('SELECT COUNT(*) FROM conversations cv WHERE cv.contact_id=?' . conv_scope('cv')); $st->execute([$contactId]);
-        if (!$st->fetchColumn()) abort(403);
-        $conv = LeadAutomationService::handover($contactId, (int)auth_user()['id']);
+        // Only a conversation the caller may see can be taken over: the newest one INSIDE their scope (their numbers; without view_all, their own / unassigned),
+        // never another agent's chat on a number they cannot use.
+        $st = db()->prepare('SELECT cv.id FROM conversations cv WHERE cv.contact_id=?' . conv_scope('cv') . ' ORDER BY COALESCE(cv.last_message_at, cv.created_at) DESC LIMIT 1'); $st->execute([$contactId]);
+        $visible = (int)$st->fetchColumn();
+        if ($visible < 1) abort(403);
+        $conv = LeadAutomationService::handover($contactId, (int)auth_user()['id'], $visible);
         AuditService::log('lead.handover', 'contact', $contactId, 'Automation stopped, handed to a person');
         flash('success', 'Automation stopped. You now own this conversation.');
         redirect($conv ? '/inbox?c=' . $conv : '/contacts/view?id=' . $contactId);
