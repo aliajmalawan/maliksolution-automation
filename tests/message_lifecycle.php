@@ -11,6 +11,7 @@
 if (PHP_SAPI !== 'cli') exit;
 $root = realpath(__DIR__ . '/..');
 chdir($root);
+require_once __DIR__ . '/n8n_guard.php';
 $keep = in_array('--keep', $argv, true);
 $PA = 8295; $PM = 8294;
 $dbName = preg_replace('/[^A-Za-z0-9_]/', '', (string)(getenv('DB_NAME') ?: 'awan_lifecycle')) . '_lifecycle_test';
@@ -218,7 +219,7 @@ t($web('root', 'GET', '/channels')['code'] === 200 && !str_contains($web('root',
 // =================================================================== 7. scope
 g('Scope');
 $git = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' ' . $a));
-t($git('status --porcelain -- app/Services/WebhookService.php app/Services/ConversationService.php app/Services/WhatsAppService.php public/webhooks') === '', 'the webhook, conversation and WhatsApp sender code were not modified by this verification');
+t(protected_changed($root, 'app/Services/WebhookService.php app/Services/ConversationService.php app/Services/WhatsAppService.php public/webhooks') === '', 'the webhook, conversation and WhatsApp sender code were not modified by this verification');
 
 foreach ($info as $i) echo "\n  INFO $i\n";
 echo "\n" . ($fail === 0 ? 'PASS' : 'FAIL') . ": $pass checks passed, $fail failed\n";

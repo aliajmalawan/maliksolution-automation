@@ -8,6 +8,7 @@
 if (PHP_SAPI !== 'cli') exit;
 $root = realpath(__DIR__ . '/..');
 chdir($root);
+require_once __DIR__ . '/n8n_guard.php';
 $keep = in_array('--keep', $argv, true);
 $PA = 8299; $PM = 8298;
 $dbName = preg_replace('/[^A-Za-z0-9_]/', '', (string)(getenv('DB_NAME') ?: 'awan_security')) . '_security_test';
@@ -138,13 +139,14 @@ t($convA > 0 && $convB > 0, 'fixtures: one conversation on each number, created 
 $routes = require $root . '/routes/web.php';
 $PUBLIC = ['/login', '/setup', '/logout', '/branding/logo'];
 $MACHINE = ['/api/n8n/reply', '/api/n8n/action', '/api/n8n/agent-task'];
+$SIGNED = ['/api/n8n/command-audio']; // signed-link endpoint (no session, no header secret): checked separately below
 $sess = fn(string $who) => ['jar' => $S[$who]['jar'], 'headers' => ['X-CSRF-Token: ' . $S[$who]['csrf'], 'X-Requested-With: XMLHttpRequest', 'Accept: application/json']];
 
 // =================================================================== 1. authentication on every route
 g('Authentication: no route works without signing in');
 $bad = []; $n = 0;
 foreach ($routes as $r) {
-    [$m, $uri] = $r; if (in_array($uri, $PUBLIC, true) || in_array($uri, $MACHINE, true)) continue;
+    [$m, $uri] = $r; if (in_array($uri, $PUBLIC, true) || in_array($uri, $MACHINE, true) || in_array($uri, $SIGNED, true)) continue;
     $n++;
     $x = hx($m, $APP . $uri, ['headers' => ['Accept: application/json', 'X-Requested-With: XMLHttpRequest'], 'json' => $m === 'POST' ? [] : null]);
     if (!in_array($x['code'], [301, 302, 303, 401, 403], true) || str_contains($x['body'], '"conversations"') ) $bad[] = "$m $uri → {$x['code']}";
@@ -271,6 +273,8 @@ foreach ($MACHINE as $u) foreach ([[], ['X-Awan-Signature: '], ['X-Awan-Signatur
     if (!in_array($x['code'], [401, 403, 503], true)) $bad[] = "$u [" . ($hd[0] ?? 'no header') . '] → ' . $x['code'];
 }
 t(!$bad, 'the three n8n machine endpoints refuse a missing, empty or wrong secret — including when no secret is configured at all (an empty header never matches an empty secret)' . ($bad ? ': ' . implode('; ', $bad) : ''));
+$au = [hx('GET', $APP . '/api/n8n/command-audio'), hx('GET', $APP . '/api/n8n/command-audio?id=1&exp=' . (time() + 600) . '&sig=' . str_repeat('0', 64)), hx('GET', $APP . '/api/n8n/command-audio?id=1&exp=1&sig=' . str_repeat('a', 64))];
+t(!array_filter($au, fn($x) => $x['code'] !== 404 || $x['body'] !== '' && stripos($x['body'], 'audio') !== false), 'the signed audio link endpoint serves nothing without a valid, unexpired signature (always 404, so a guess reveals nothing)');
 $srcN8n = (string)file_get_contents($root . '/app/Services/N8nService.php') . (string)file_get_contents($root . '/public/webhooks/whatsapp.php');
 t(substr_count($srcN8n, 'hash_equals') >= 3, 'secrets and signatures are compared with hash_equals (constant time)');
 
@@ -352,7 +356,7 @@ t(str_contains($ign, '.env') && str_contains($ign, 'storage'), '.gitignore exclu
 
 $git = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' status --porcelain -- ' . $a));
 g('Scope');
-t($git('app/Services/N8nService.php app/Services/ConversationService.php app/Controllers/N8nController.php app/Controllers/AuthController.php app/Services/WebhookService.php public/webhooks public/index.php app/Middleware') === '', 'this review modified no protected security / webhook / n8n file');
+t(protected_changed($root, 'app/Services/ConversationService.php app/Controllers/N8nController.php app/Controllers/AuthController.php app/Services/WebhookService.php public/webhooks public/index.php app/Middleware') === '' && n8n_change_is_approved($root), 'this review modified no protected security / webhook / n8n file');
 foreach ($info as $i) echo "\n  INFO $i\n";
 echo "\n" . ($fail === 0 ? 'PASS' : 'FAIL') . ": $pass checks passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

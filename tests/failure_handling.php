@@ -8,6 +8,7 @@
 if (PHP_SAPI !== 'cli') exit;
 $root = realpath(__DIR__ . '/..');
 chdir($root);
+require_once __DIR__ . '/n8n_guard.php';
 $keep = in_array('--keep', $argv, true);
 $PA = 8301; $PM = 8300;
 $dbName = preg_replace('/[^A-Za-z0-9_]/', '', (string)(getenv('DB_NAME') ?: 'awan_failure')) . '_failure_test';
@@ -158,6 +159,6 @@ t((string)$one("SELECT status FROM messages WHERE message_body='crashed mid-send
 
 g('Scope');
 $git = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' status --porcelain -- ' . $a));
-t($git('app/Services/N8nService.php app/Services/ConversationService.php app/Services/WebhookService.php app/Services/WhatsAppService.php public/webhooks') === '', 'no protected file was modified');
+t(protected_changed($root, 'app/Services/ConversationService.php app/Services/WebhookService.php app/Services/WhatsAppService.php public/webhooks') === '' && n8n_change_is_approved($root), 'no protected file was modified');
 echo "\n" . ($fail === 0 ? 'PASS' : 'FAIL') . ": $pass checks passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

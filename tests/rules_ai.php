@@ -330,9 +330,9 @@ $setMode($B, 'off');
 
 g('Protected parts');
 $git = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' status --porcelain -- ' . $a));
-t($git('app/Controllers/N8nController.php app/Services/ConversationService.php app/Services/WebhookService.php app/Controllers/AuthController.php app/Controllers/AgentController.php app/Models/Permissions.php public/webhooks public/index.php') === '', 'every other protected file is unchanged');
+t(protected_changed($root, 'app/Controllers/N8nController.php app/Services/ConversationService.php app/Services/WebhookService.php app/Controllers/AuthController.php app/Controllers/AgentController.php app/Models/Permissions.php public/webhooks public/index.php') === '', 'every other protected file is unchanged');
 t(n8n_change_is_approved($root), 'N8nService.php: only the approved lines were replaced; everything else in the diff is an addition');
-$diff = (string)shell_exec('git -C ' . escapeshellarg($root) . ' diff -U0 -- app/Services/N8nService.php');
+$diff = (string)shell_exec('git -C ' . escapeshellarg($root) . ' diff -U0 ' . release_base($root) . ' -- app/Services/N8nService.php');
 t(!preg_match('/^[-+].*(function (pauseAi|resumeAi|processReply|deliver)\b)/m', $diff), 'pauseAi / resumeAi / processReply / deliver are untouched');
 echo "\n" . ($fail === 0 ? 'PASS' : 'FAIL') . ": $pass checks passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

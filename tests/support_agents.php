@@ -10,6 +10,7 @@
 if (PHP_SAPI !== 'cli') exit;
 $root = realpath(__DIR__ . '/..');
 chdir($root);
+require_once __DIR__ . '/n8n_guard.php';
 $keep = in_array('--keep', $argv, true);
 $PORT = 8293;
 $dbName = preg_replace('/[^A-Za-z0-9_]/', '', (string)(getenv('DB_NAME') ?: 'awan_support')) . '_support_test';
@@ -239,7 +240,7 @@ g('Scope — no second agent system, protected code untouched');
 $git = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' ' . $a));
 foreach (['app/Services/ConversationService.php', 'app/Services/N8nService.php', 'app/Controllers/N8nController.php', 'app/Controllers/AuthController.php', 'app/Controllers/AgentController.php',
           'app/Models/Permissions.php', 'app/Services/WebhookService.php', 'app/Services/WhatsAppService.php', 'public/webhooks/whatsapp.php', 'public/index.php'] as $f)
-    t($git('diff main --name-only -- ' . escapeshellarg($f)) === '', "$f is identical to main");
+    t($f === 'app/Services/N8nService.php' ? n8n_change_is_approved($root) : protected_changed($root, escapeshellarg($f)) === '', $f === 'app/Services/N8nService.php' ? "$f differs from the base only by the approved rules_ai change" : "$f is identical to the release base");
 t($git('status --porcelain -- database') === '', 'no migration and no table was added (the existing users / agent_channels / conversations / conversation_assignments are used)');
 
 echo "\n" . ($fail === 0 ? 'PASS' : 'FAIL') . ": $pass checks passed, $fail failed\n";

@@ -1,11 +1,39 @@
 <?php
 /**
- * N8nService.php is a protected file. The owner approved ONE additive change (rules_ai mode). This guard accepts the file only while
- * every removed line of its diff is one of the six lines the approval covers, i.e. nothing else was rewritten or deleted.
+ * Protected-file guards for the release tree. All comparisons are against the release base (the merge-base with main), so they stay meaningful
+ * after the work is committed (git status alone is empty once everything is committed).
+ *
+ *  - N8nService.php: the owner approved ONE additive change (rules_ai mode). Accepted only while every REMOVED line is one of the six lines
+ *    the approval covers.
+ *  - ChatController.php: the owner approved the audited Customer Support additions (eligibleAgents, claim, workload, assignment history,
+ *    support assignment integration). Accepted only while every removed line is one of the audited ten and no line added or removed touches
+ *    the AI pause / resume code.
+ *  - protected_changed(): every other protected path must be byte-identical to the base.
  */
+function release_base(string $root): string
+{
+    $b = trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' merge-base HEAD main 2>NUL'));
+    return $b !== '' ? $b : 'HEAD';
+}
+
+/** Paths (space separated) that differ from the release base, committed or not. '' = none changed. */
+function protected_changed(string $root, string $paths): string
+{
+    $g = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' ' . $a));
+    return trim($g('status --porcelain -- ' . $paths) . "\n" . $g('diff --name-only ' . release_base($root) . ' -- ' . $paths));
+}
+
+function removed_lines(string $root, string $file): array
+{
+    $diff = (string)shell_exec('git -C ' . escapeshellarg($root) . ' diff -U0 ' . release_base($root) . ' -- ' . escapeshellarg($file));
+    $out = [];
+    foreach (preg_split('/\r?\n/', $diff) as $l) if ($l !== '' && $l[0] === '-' && !str_starts_with($l, '---')) $out[] = trim(substr($l, 1));
+    return $out;
+}
+
 function n8n_change_is_approved(string $root): bool
 {
-    static $allowed = [
+    $allowed = [
         "public const MODES = ['off', 'ai', 'rules'];",
         "if (($" . "row['automation_mode'] ?? 'rules') !== 'ai') return 'automation_mode_not_ai';",
         "if (!$" . "r || $" . "r['automation_mode'] !== 'ai') return null;",
@@ -13,10 +41,33 @@ function n8n_change_is_approved(string $root): bool
         "if (($" . "r['automation_mode'] ?? 'rules') !== 'ai') return; // only channels wired to n8n",
         "$" . "aiNames = db()->query(\"SELECT channel_name FROM whatsapp_channels WHERE automation_mode='ai' AND is_active=1 ORDER BY id\")->fetchAll(\\PDO::FETCH_COLUMN);",
     ];
-    $diff = (string)shell_exec('git -C ' . escapeshellarg($root) . ' diff -U0 -- app/Services/N8nService.php');
-    foreach (preg_split('/\r?\n/', $diff) as $l) {
-        if ($l === '' || $l[0] !== '-' || str_starts_with($l, '---')) continue;
-        if (!in_array(trim(substr($l, 1)), $allowed, true)) return false;
-    }
+    foreach (removed_lines($root, 'app/Services/N8nService.php') as $l) if (!in_array($l, $allowed, true)) return false;
     return true;
+}
+
+function chat_change_is_approved(string $root): bool
+{
+    $allowed = [
+        "$" . "st = db()->prepare('SELECT DISTINCT u.id,u.name FROM users u JOIN roles r ON r.id=u.role_id LEFT JOIN agent_channels ac ON ac.user_id=u.id",
+        "WHERE u.status=\"active\" AND r.name IN (' . \\App\\Models\\Permissions::sqlRoles('conversations.reply') . ')",
+        "AND (r.name IN (\"super_admin\",\"admin\") OR ac.channel_id=?) ORDER BY u.name');",
+        "$" . "st->execute([$" . "channelId]);",
+        "json_out(['ok' => true, 'items' => $" . "st->fetchAll(), 'teams' => $" . "teams]);",
+        "$" . "st = db()->prepare('SELECT 1 FROM users u JOIN roles r ON r.id=u.role_id LEFT JOIN agent_channels ac ON ac.user_id=u.id AND ac.channel_id=?",
+        "WHERE u.id=? AND u.status=\"active\" AND r.name IN (' . \\App\\Models\\Permissions::sqlRoles('conversations.reply') . ')",
+        "AND (r.name IN (\"super_admin\",\"admin\") OR ac.channel_id IS NOT NULL)');",
+        "$" . "st->execute([$" . "conv['channel_id'], $" . "agentId]);",
+        "if (!$" . "st->fetchColumn()) json_out(['ok' => false, 'error' => 'That agent cannot access this number'], 422);",
+    ];
+    foreach (removed_lines($root, 'app/Controllers/ChatController.php') as $l) if (!in_array($l, $allowed, true)) return false;
+    $diff = (string)shell_exec('git -C ' . escapeshellarg($root) . ' diff -U0 ' . release_base($root) . ' -- app/Controllers/ChatController.php');
+    foreach (preg_split('/\r?\n/', $diff) as $l) if ($l !== '' && in_array($l[0], ['+', '-'], true) && !str_starts_with($l, '+++') && !str_starts_with($l, '---') && preg_match('/pauseAi|resumeAi|ai_paused|aiAllowed/', $l)) return false;
+    return true;
+}
+
+/** Migration files changed relative to the release base (committed or not), as "STATUS path" lines. */
+function migration_changes(string $root): string
+{
+    $g = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' ' . $a));
+    return trim($g('status --porcelain -- database/migrations') . "\n" . $g('diff --name-status ' . release_base($root) . ' -- database/migrations'));
 }

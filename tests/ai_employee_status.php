@@ -231,6 +231,6 @@ $sj = shell_exec('"C:/Program Files/nodejs/node.exe" ' . escapeshellarg($root . 
 t(str_contains((string)$sj, 'PASS'), 'indicator logic (live / paused / stale / wait, text, number mapping): ' . trim((string)$sj));
 $git = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' status --porcelain -- ' . $a));
 g('Scope of this change');
-t($git('app/Services/ConversationService.php app/Controllers/N8nController.php app/Services/WebhookService.php public/webhooks') === '' && n8n_change_is_approved($root) && !preg_match('/\\S+\\s+database\\/migrations\\/(?!(?:02[789]|03[0-5])_)/', $git('database/migrations')), 'no protected file and no migration (other than the new 027 / 028) was changed');
+t(protected_changed($root, 'app/Services/ConversationService.php app/Controllers/N8nController.php app/Services/WebhookService.php public/webhooks') === '' && n8n_change_is_approved($root) && !preg_match('/\\S+\\s+database\\/migrations\\/(?!(?:02[789]|03[0-5])_)/', migration_changes($root)), 'no protected file and no migration (other than the new 027 / 028) was changed');
 echo "\n" . ($fail === 0 ? 'PASS' : 'FAIL') . ": $pass checks passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);
