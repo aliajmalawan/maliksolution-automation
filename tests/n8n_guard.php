@@ -3,8 +3,8 @@
  * Protected-file guards for the release tree. All comparisons are against the release base (the pre-release commit 8506d95 of main), so they stay meaningful
  * after the work is committed (git status alone is empty once everything is committed).
  *
- *  - N8nService.php: the owner approved ONE additive change (rules_ai mode). Accepted only while every REMOVED line is one of the six lines
- *    the approval covers.
+ *  - N8nService.php: the owner approved TWO changes (rules_ai mode; connection saved from Integrations → n8n). Accepted only while every
+ *    REMOVED line is one of the ten lines those approvals cover.
  *  - ChatController.php: the owner approved the audited Customer Support additions (eligibleAgents, claim, workload, assignment history,
  *    support assignment integration). Accepted only while every removed line is one of the audited ten and no line added or removed touches
  *    the AI pause / resume code.
@@ -44,6 +44,19 @@ function n8n_change_is_approved(string $root): bool
         "if (!$" . "r || ($" . "r['automation_mode'] ?? 'rules') !== 'ai') return;                    // only channels wired to the AI agent",
         "if (($" . "r['automation_mode'] ?? 'rules') !== 'ai') return; // only channels wired to n8n",
         "$" . "aiNames = db()->query(\"SELECT channel_name FROM whatsapp_channels WHERE automation_mode='ai' AND is_active=1 ORDER BY id\")->fetchAll(\\PDO::FETCH_COLUMN);",
+        // web-based n8n connection: url(), secret() and status() read the saved value first, then .env
+        <<<'PHP'
+public static function secret(): string { return (string)env('N8N_WEBHOOK_SECRET', ''); }
+PHP,
+        <<<'PHP'
+$u = trim((string)env('N8N_WEBHOOK_URL', ''));
+PHP,
+        <<<'PHP'
+$inUse = trim((string)env('N8N_WEBHOOK_URL', '')) !== '' || self::secret() !== '';
+PHP,
+        <<<'PHP'
+$rawUrl = trim((string)env('N8N_WEBHOOK_URL', ''));
+PHP,
     ];
     foreach (removed_lines($root, 'app/Services/N8nService.php') as $l) if (!in_array($l, $allowed, true)) return false;
     return true;

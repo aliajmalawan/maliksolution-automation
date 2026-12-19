@@ -60,6 +60,29 @@ $modeLabel = ['ai' => ['AI (n8n)', 'ok'], 'rules' => ['Rules (built-in)', 'warn'
         <?php endif; ?>
       </div>
 
+      <?php if ((auth_user()['role'] ?? '') === 'super_admin'): $src = $conn['sources']; ?>
+        <form method="post" action="<?= url('/integrations/n8n/connection') ?>" class="card ep-card mt-3 mb-0" autocomplete="off"><?= csrf_field() ?>
+          <div class="card-header ep-ch"><span class="ep-ch-ic"><i class="fa-solid fa-sliders"></i></span><div><div class="ep-ch-t">Connection setup</div><div class="ep-ch-s">Saved in the database. Empty URL = the server's .env setting is used.</div></div></div>
+          <div class="card-body">
+            <div class="row g-3">
+              <div class="col-md-7"><label class="form-label small fw-semibold" for="n8nBase">n8n URL</label>
+                <input type="url" class="form-control" id="n8nBase" name="base_url" maxlength="300" value="<?= e($conn['base']) ?>" placeholder="https://your-name.app.n8n.cloud"></div>
+              <div class="col-md-5"><label class="form-label small fw-semibold" for="n8nPath">Workflow path</label>
+                <input type="text" class="form-control font-monospace" id="n8nPath" name="webhook_path" maxlength="100" value="<?= e($conn['path']) ?>" placeholder="<?= e($hook['expected_path']) ?>"></div>
+              <div class="col-12"><label class="form-label small fw-semibold" for="n8nNewSecret">New secret (N8N_WEBHOOK_SECRET)</label>
+                <input type="password" class="form-control font-monospace" id="n8nNewSecret" name="secret" maxlength="255" autocomplete="new-password" placeholder="Leave empty to keep the current secret">
+                <div class="form-check mt-2"><input class="form-check-input" type="checkbox" id="n8nGen" name="generate" value="1"><label class="form-check-label small" for="n8nGen">Generate a new secret for me</label></div>
+                <div class="form-text">After changing the secret, put the same value into the n8n Header Auth credential (header <code>X-Awan-Signature</code>).</div></div>
+            </div>
+            <div class="d-flex flex-wrap align-items-center gap-2 mt-3">
+              <button type="submit" class="btn btn-primary">Save connection</button>
+              <?php if ($src['url'] === 'saved' || $src['secret'] === 'saved'): ?><button type="submit" name="reset" value="1" class="btn btn-outline-secondary" formnovalidate>Use .env settings again</button><?php endif; ?>
+              <span class="small text-muted ms-auto">In use — URL: <b><?= $src['url'] === 'saved' ? 'saved here' : '.env' ?></b> · secret: <b><?= $src['secret'] === 'saved' ? 'saved here' : '.env' ?></b></span>
+            </div>
+          </div>
+        </form>
+      <?php endif; ?>
+
       <div class="mt-3 ep-n8n">
         <?php view('integrations/_n8n_connection', ['channels' => $channels, 'back' => '/integrations/n8n']); ?>
       </div>
@@ -95,7 +118,7 @@ $modeLabel = ['ai' => ['AI (n8n)', 'ok'], 'rules' => ['Rules (built-in)', 'warn'
           <?php endforeach; endif; ?>
         </div>
       </div>
-      <p class="ep-hint mt-3 mb-0"><i class="fa-solid fa-circle-info"></i> The webhook URL and Header Auth secret are server settings (<code>N8N_WEBHOOK_URL</code>, <code>N8N_WEBHOOK_SECRET</code> in <code>.env</code>). They are never shown in the page source.</p>
+      <p class="ep-hint mt-3 mb-0"><i class="fa-solid fa-circle-info"></i> The webhook URL and Header Auth secret can be saved here by a Super Admin; otherwise <code>.env</code> is used. The secret is stored encrypted and is never in the page source.</p>
      </div>
     </div>
   </div>

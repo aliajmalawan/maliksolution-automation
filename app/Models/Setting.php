@@ -13,6 +13,8 @@ class Setting
     public const UPLOAD_MAX_MB = ['image' => 5, 'sticker' => 1, 'audio' => 16, 'video' => 16, 'document' => 100];
 
     public const DEFAULTS = [
+        // n8n connection saved from Integrations → n8n (Super Admin). Empty = use .env. The secret is stored ONLY encrypted.
+        'n8n_base_url' => '', 'n8n_webhook_path' => '', 'n8n_secret_enc' => '',
         'company_name' => 'Malik Solution',
         'company_logo' => '',          // file name in storage/branding (managed by BrandingService)
         'timezone' => 'Asia/Karachi',

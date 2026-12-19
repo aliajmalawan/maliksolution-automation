@@ -315,6 +315,13 @@ function db_transaction(callable $fn) {
 // ============================ security helpers ============================================================
 /** Remove anything that looks like a credential from text that is about to be logged or shown. */
 function redact_secrets(string $s): string {
+    static $busy = false;   // reading the saved n8n secret may itself log (database down): never recurse
+    if (!$busy) {
+        $busy = true;
+        try { if (class_exists(\App\Services\N8nService::class) && strlen($v = \App\Services\N8nService::secret()) >= 6) $s = str_replace($v, '[redacted]', $s); }
+        catch (\Throwable) {}
+        $busy = false;
+    }
     foreach (['APP_KEY', 'META_APP_SECRET', 'WEBHOOK_VERIFY_TOKEN', 'DB_PASS', 'N8N_WEBHOOK_SECRET', 'N8N_API_KEY', 'ANTHROPIC_API_KEY', 'CLAUDE_API_KEY', 'OPENAI_API_KEY'] as $k) {
         $v = (string)env($k, '');
         if (strlen($v) >= 6) $s = str_replace($v, '[redacted]', $s);

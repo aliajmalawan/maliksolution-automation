@@ -29,12 +29,38 @@ class N8nService
     /** Path of the Master workflow's production webhook (https://<n8n>/webhook/awan-inbox-csr-events). */
     public const MASTER_PATH = 'awan-inbox-csr-events';
 
-    public static function secret(): string { return (string)env('N8N_WEBHOOK_SECRET', ''); }
+    /** A value saved from Integrations → n8n ('' when none, or when the database is not reachable). */
+    private static function stored(string $key): string
+    {
+        try { return trim(\App\Models\Setting::get($key)); } catch (\Throwable) { return ''; }
+    }
+
+    /** Saved secret first, else .env. A saved secret that cannot be decrypted (APP_KEY changed) gives '' — never a silent fallback. */
+    public static function secret(): string
+    {
+        $enc = self::stored('n8n_secret_enc');
+        if ($enc === '') return (string)env('N8N_WEBHOOK_SECRET', '');
+        try { return (string)EncryptionService::decrypt($enc); } catch (\Throwable) { return ''; }
+    }
+
+    /** Where the values in use come from: 'saved' (web page) or 'env'. */
+    public static function sources(): array
+    {
+        return ['url' => self::stored('n8n_base_url') !== '' ? 'saved' : 'env', 'secret' => self::stored('n8n_secret_enc') !== '' ? 'saved' : 'env'];
+    }
+
+    /** The configured webhook URL before validation: saved n8n URL + /webhook/ + saved path, else .env. */
+    private static function rawUrl(): string
+    {
+        $base = self::stored('n8n_base_url');
+        if ($base === '') return trim((string)env('N8N_WEBHOOK_URL', ''));
+        return rtrim($base, '/') . '/webhook/' . (self::stored('n8n_webhook_path') ?: self::MASTER_PATH);
+    }
 
     /** Validated target URL, or '' when not configured / not acceptable (https only; http is allowed solely when APP_ENV=testing). */
     public static function url(): string
     {
-        $u = trim((string)env('N8N_WEBHOOK_URL', ''));
+        $u = self::rawUrl();
         if ($u === '') return '';
         $p = parse_url($u);
         if (!$p || empty($p['host']) || !in_array($p['scheme'] ?? '', ['https', 'http'], true)) return '';
@@ -400,7 +426,7 @@ class N8nService
     {
         $rows = []; $issues = [];
         $row = function (string $label, string $state, string $detail) use (&$rows) { $rows[] = [$label, $state, $detail]; };
-        $inUse = trim((string)env('N8N_WEBHOOK_URL', '')) !== '' || self::secret() !== '';
+        $inUse = self::rawUrl() !== '' || self::secret() !== '';
         $done = function (string $verdict, string $state, string $headline) use (&$issues, &$rows, &$inUse) {
             return ['verdict' => $verdict, 'state' => $state, 'headline' => $headline, 'issues' => $issues, 'rows' => $rows, 'in_use' => $inUse];
         };
@@ -417,7 +443,7 @@ class N8nService
         $row('Database', 'ok', 'Migration 012 applied');
 
         // 2) configuration (names only, never values)
-        $rawUrl = trim((string)env('N8N_WEBHOOK_URL', ''));
+        $rawUrl = self::rawUrl();
         $secret = self::secret();
         if ($rawUrl === '') { $row('N8N_WEBHOOK_URL', 'bad', 'Not set'); $issues[] = 'Set N8N_WEBHOOK_URL to the https “Production URL” of the n8n webhook node.'; }
         elseif (self::url() === '') { $row('N8N_WEBHOOK_URL', 'bad', 'Set, but not accepted (must be https://, without a username/password)'); $issues[] = 'Fix N8N_WEBHOOK_URL: it must start with https:// and contain no credentials.'; }

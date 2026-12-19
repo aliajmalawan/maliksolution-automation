@@ -102,6 +102,7 @@ return [
     ['POST', '/ai-employees/delete',   [AiAgentController::class, 'delete'],  $perm('automation.manage')],
     ['POST', '/ai-employees/decide',   [AiAgentController::class, 'decide'],  $perm('automation.manage')],
     ['GET',  '/integrations/n8n',                  [IntegrationController::class, 'n8n'],                 $perm('credentials.manage')],
+    ['POST', '/integrations/n8n/connection',       [IntegrationController::class, 'saveN8nConnection'],   $perm('credentials.manage')],   // Super Admin check inside
     ['GET',  '/integrations/whatsapp',             [IntegrationController::class, 'whatsapp'],            $perm('channels.view')],
     ['POST', '/integrations/whatsapp/app-id',      [IntegrationController::class, 'saveMetaAppId'],       $perm('credentials.manage')],
     ['POST', '/integrations/whatsapp/fallback',    [IntegrationController::class, 'saveFallbackTemplates'], $perm('credentials.manage')],

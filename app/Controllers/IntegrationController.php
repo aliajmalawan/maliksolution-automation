@@ -2,7 +2,7 @@
 namespace App\Controllers;
 
 use App\Models\{Channel, Setting, Template};
-use App\Services\{AuditService, EduPortalDashboardService, EduPortalImportService, EduPortalService, EduPortalWebhookService, LeadAutomationService, N8nService};
+use App\Services\{AuditService, EncryptionService, EduPortalDashboardService, EduPortalImportService, EduPortalService, EduPortalWebhookService, LeadAutomationService, N8nService};
 
 /** Integrations → EduPortal. Credentials are write-only: the API key is accepted, stored encrypted, and never sent back to the browser. */
 class IntegrationController
@@ -98,7 +98,53 @@ class IntegrationController
             'title' => 'n8n integration', 'active' => 'integrations', 'st' => $st,
             'channels' => Channel::all(allowed_channel_ids()), 'modes' => N8nService::channelModes(),
             'counts' => N8nService::counts(), 'configured' => N8nService::configured(), 'hook' => N8nService::webhookSummary(),
+            'conn' => ['base' => Setting::get('n8n_base_url'), 'path' => Setting::get('n8n_webhook_path'), 'sources' => N8nService::sources()],
         ]);
+    }
+
+    /** POST: the n8n URL, webhook path and Header Auth secret, saved in the database (Super Admin only). The secret is write-only here. */
+    public function saveN8nConnection(): void
+    {
+        $back = '/integrations/n8n';
+        $fail = function (string $m) use ($back): never { flash('danger', $m); redirect($back); };
+        if ((auth_user()['role'] ?? '') !== 'super_admin') $fail('Only a Super Admin can change the n8n connection.');
+
+        if (input('reset') === '1') {
+            Setting::set(['n8n_base_url' => '', 'n8n_webhook_path' => '', 'n8n_secret_enc' => '']);
+            AuditService::log('n8n.connection', 'settings', null, 'n8n connection reset to the server (.env) values');
+            flash('success', 'Saved values removed. The .env settings are used again.');
+            redirect($back);
+        }
+
+        $base = trim((string)input('base_url'));
+        $path = trim(trim((string)input('webhook_path')), '/');
+        if ($base !== '' && preg_match('~^(.*?)/webhook/([^?#]+)$~', $base, $m)) { $base = $m[1]; if ($path === '') $path = trim($m[2], '/'); } // a pasted full Production URL
+        $base = rtrim($base, '/');
+        if ($base !== '') {
+            $p = parse_url($base);
+            $schemes = env('APP_ENV') === 'testing' ? ['https', 'http'] : ['https'];
+            if (!$p || empty($p['host']) || !in_array($p['scheme'] ?? '', $schemes, true) || isset($p['user']) || isset($p['pass']) || isset($p['query']) || isset($p['fragment'])
+                || str_contains($base, '/webhook-test') || preg_match('/\s/', $base) || strlen($base) > 200) $fail('n8n URL must be your https address, for example https://your-name.app.n8n.cloud (not a test URL).');
+        }
+        if ($path !== '' && !preg_match('~^[A-Za-z0-9][A-Za-z0-9_\-/]{0,99}$~', $path)) $fail('Workflow path: letters, numbers, - _ and / only.');
+        if ($base === '' && $path !== '') $fail('Enter the n8n URL together with the workflow path.');
+        $aiTasks = rtrim(trim((string)env('N8N_AI_TASKS_WEBHOOK_URL', '')), '/');
+        if ($base !== '' && $aiTasks !== '' && $aiTasks === $base . '/webhook/' . ($path ?: N8nService::MASTER_PATH)) $fail('That is the AI-task webhook. The message webhook must be a different workflow.');
+
+        $secret = isset($_POST['secret']) && is_string($_POST['secret']) ? $_POST['secret'] : '';
+        $generate = input('generate') === '1';
+        if ($generate) $secret = bin2hex(random_bytes(32));
+        if ($secret !== '' && !preg_match('/^[\x21-\x7E]{16,255}$/', $secret)) $fail('Secret: 16 to 255 characters, without spaces.');
+
+        $save = ['n8n_base_url' => $base, 'n8n_webhook_path' => $base === '' ? '' : ($path ?: N8nService::MASTER_PATH)];
+        if ($secret !== '') {
+            try { $save['n8n_secret_enc'] = EncryptionService::encrypt($secret); }
+            catch (\RuntimeException $e) { $fail($e->getMessage()); }
+        }
+        Setting::set($save);
+        AuditService::log('n8n.connection', 'settings', null, 'n8n connection saved: ' . ($base === '' ? 'URL from .env' : parse_url($base, PHP_URL_HOST) . ' /webhook/' . $save['n8n_webhook_path']) . ($secret !== '' ? ($generate ? ', new secret generated' : ', secret changed') : ', secret unchanged'));
+        flash('success', 'n8n connection saved.' . ($secret !== '' ? ' Now put the same secret into the n8n Header Auth credential (use Show / Copy below), otherwise messages will be rejected.' : ''));
+        redirect($back);
     }
 
     /** Integrations → WhatsApp Cloud API: every number with its API / webhook health, the app-level webhook and the WABAs. */
