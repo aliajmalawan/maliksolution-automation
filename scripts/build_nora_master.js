@@ -7,6 +7,7 @@
  * The output contains everything the export contains (phone numbers, internal prompts): it is gitignored, never commit it.
  */
 'use strict';
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -16,6 +17,8 @@ const TASK_FILE = path.join(ROOT, 'docs', 'n8n', 'nora_ai_task_orchestrator.json
 const OUTPUT = path.join(ROOT, 'docs', 'n8n', 'malik_master_nora_ai_integrated.json');
 const WORKFLOW_NAME = 'Malik Solution - Master AI Automation';
 const SOURCE_NODES = 189;
+/** The one reviewed export (19 Dec 2026). A newer export must be reviewed first, then this value changed on purpose. */
+const SOURCE_SHA256 = '941bb1fc8ad93cd94de0d60ea701632406274d94d53ed9d8dd36b742cc2ed501';
 const INBOX = 'https://inbox.maliksolution.com/api/n8n';
 const TASK_PREFIX = 'Nora · Task · ';
 const TASK_TABLE = { __rl: true, mode: 'id', value: 'REPLACE_WITH_NORA_TASK_EVENTS_TABLE_ID', cachedResultName: 'nora_task_events' };
@@ -30,7 +33,7 @@ APPROVED KNOWLEDGE (highest priority):
 
 COMPLAINTS AND ESCALATION:
 - Complaints: apologise once, acknowledge, collect school name, contact person, module and a short description, then set ticket.create=true (type "complaint" or "support").
-- escalate_to_human=true when the customer asks for a person, is angry, the problem stays unresolved, asks for a refund, mentions legal action, or anything is unsafe to automate. A human colleague (Hira) handles these.
+- escalate_to_human=true when the customer asks for a person, is angry, the problem stays unresolved, asks for a refund, mentions legal action, or anything is unsafe to automate. Set the flag only: nobody has been notified by you.
 - urgent=true only if the whole school is blocked, fee payments are failing or data appears lost.
 
 OUTPUT: Return ONLY one JSON object (no markdown):
@@ -39,7 +42,8 @@ OUTPUT: Return ONLY one JSON object (no markdown):
 REPLY RULES:
 - Reply in the customer's language: urdu = Urdu script, roman_urdu = Roman Urdu, english = English.
 - WhatsApp style: short, polite, professional, under ~90 words, no headings, at most one emoji.
-- Never claim something was done (refund issued, bug fixed, data changed, a person assigned). When you escalate, say the team will follow up. Only mention a ticket being recorded when ticket.create is true.
+- Never claim something was done (refund issued, bug fixed, data changed, a ticket or complaint sent).
+- Never say or imply that a person, team or Hira has been informed, notified or assigned, or will contact, call, reply or follow up. You cannot verify that. When you escalate, say only that you are not able to resolve this here.
 - Never ask for passwords, OTPs, CNIC, bank or card details. If the customer shares one, ask them not to and never repeat it.
 - Ask at most two questions at a time. Use only this conversation; never mention other customers.
 - If the message is an image/voice/document placeholder you cannot see, acknowledge it and ask for a short written description.`;
@@ -49,7 +53,7 @@ You cannot send messages to customers, change records or run actions: never say 
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
 
-/** Source export: argument, MASTER_EXPORT, a file in the project root, then the Downloads folder. */
+/** Source export: argument, MASTER_EXPORT, a file in the project root, then the Downloads folder. Only the pinned file is accepted. */
 function findSource(arg) {
   const downloads = path.join(os.homedir(), 'Downloads');
   const names = [`${WORKFLOW_NAME} (1).json`, `${WORKFLOW_NAME}.json`];
@@ -58,11 +62,14 @@ function findSource(arg) {
   const seen = [];
   for (const file of candidates) {
     if (!fs.existsSync(file)) continue;
-    const wf = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (wf.name === WORKFLOW_NAME && wf.nodes.length === SOURCE_NODES) return { file, wf };
-    seen.push(`${file} (${wf.nodes.length} nodes)`);
+    const bytes = fs.readFileSync(file);
+    const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+    if (hash !== SOURCE_SHA256) { seen.push(`${file} (sha256 ${hash.slice(0, 12)}…)`); continue; }
+    const wf = JSON.parse(bytes.toString('utf8'));
+    if (wf.name !== WORKFLOW_NAME || wf.nodes.length !== SOURCE_NODES) throw new Error('Pinned file is not the expected workflow: ' + file);
+    return { file, wf };
   }
-  throw new Error(`No Master export with ${SOURCE_NODES} nodes found. ${seen.length ? 'Rejected: ' + seen.join('; ') : 'Checked: ' + candidates.join('; ')}`);
+  throw new Error(`The pinned Master export (sha256 ${SOURCE_SHA256.slice(0, 12)}…) was not found. ${seen.length ? 'Rejected: ' + seen.join('; ') : 'Checked: ' + candidates.join('; ')}`);
 }
 
 function build(source, taskWorkflow = JSON.parse(fs.readFileSync(TASK_FILE, 'utf8'))) {
@@ -130,7 +137,7 @@ function build(source, taskWorkflow = JSON.parse(fs.readFileSync(TASK_FILE, 'utf
   // ------------------------------------------------------------ 2. real Inbox handover (shipped DISABLED), after the reply was delivered
   add({
     parameters: { conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose', version: 2 }, combinator: 'and', conditions: [{ id: 'nora-handover-needed',
-      leftValue: "={{ $('Prepare Outbound Reply').item.json.agent === 'csr_support' && $('Prepare Outbound Reply').item.json.escalate_to_human === true && $('Prepare Outbound Reply').item.json.is_test !== true }}",
+      leftValue: "={{ $('Prepare Outbound Reply').item.json.agent === 'csr_support' && $('Prepare Outbound Reply').item.json.escalate_to_human === true && $('Prepare Outbound Reply').item.json.is_test !== true && (!$('Log Send Skipped').isExecuted || ['failed_whatsapp_send', 'refused_window_closed'].includes($('Validate Inbox Response').isExecuted ? $('Validate Inbox Response').item.json.send_decision : $('Final Send Gate').item.json.send_decision)) }}",
       rightValue: '', operator: { type: 'boolean', operation: 'true', singleValue: true } }] }, looseTypeValidation: true, options: {} },
     id: 'nora-handover-if', name: 'Nora · Needs Inbox Handover?', type: 'n8n-nodes-base.if', typeVersion: 2.2, position: [8416, 4000],
   });
@@ -140,9 +147,187 @@ function build(source, taskWorkflow = JSON.parse(fs.readFileSync(TASK_FILE, 'utf
   link('Save Conversation State', 'Nora · Needs Inbox Handover?');
   link('Nora · Needs Inbox Handover?', 'Nora · Escalate in Inbox');
 
+  // ------------------------------------------------------------ 3. FAIL-CLOSED pause gate: only an explicit ai_may_reply=true may send
+  const recheck = wf.connections['Re-check Pause State'].main[0];
+  if (recheck.length !== 1 || recheck[0].node !== 'Final Send Gate') throw new Error('Unexpected connection before Final Send Gate: ' + JSON.stringify(recheck));
+  recheck[0].node = 'Nora · Inbox Pause Check';
+  const permissionBody = (id) => "={{ JSON.stringify({ action: 'csr_context', params: { conversation_id: Number(" + id + "), limit: 1 } }) }}";
+  const retry = { retryOnFail: true, maxTries: 2, waitBetweenTries: 2000 };
+  inboxAction('Nora · Inbox Pause Check', 'nora-inbox-pause-check', [6496, 2060], permissionBody("$('Prepare Outbound Reply').item.json.conversation_id"),
+    { ...retry, notes: 'Read-only. Fail closed: nothing is sent unless the Inbox answers ai_may_reply=true.' });
+  link('Nora · Inbox Pause Check', 'Final Send Gate');
+
+  const gate = need('Final Send Gate');
+  const sentLines = gate.parameters.jsCode.split('\n').slice(0, 2);
+  if (!sentLines[0].startsWith("const r = $('Prepare Outbound Reply')") || !sentLines[1].startsWith('const sent = ')) throw new Error('Unexpected Final Send Gate code');
+  gate.parameters.jsCode = [
+    ...sentLines,
+    "const byTime = (a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')) || ((a.id || 0) - (b.id || 0));",
+    "const states = $('Re-check Pause State').all().map(i => i.json).filter(x => x && x.conversation_id === r.conversation_id).sort(byTime);",
+    "const latest = states[states.length - 1] || {};",
+    "// FAIL CLOSED. The Inbox is the only authority on takeover, resume and the master switch.",
+    "const probe = $('Nora · Inbox Pause Check').first().json || {};",
+    "const code = Number(probe.statusCode || 0);",
+    "const inbox = (probe.body && typeof probe.body === 'object') ? probe.body : {};",
+    "const verified = code === 200 && inbox.ok === true && typeof inbox.ai_may_reply === 'boolean';",
+    "// Extra hold only: the AI's own escalation, 6 h (or without a readable time).",
+    "const upd = latest.updated_at ? DateTime.fromISO(String(latest.updated_at)) : null;",
+    "const aiHold = String(latest.ai_paused) === 'true' && String(latest.paused_by) === 'ai_handover' && (upd && upd.isValid ? DateTime.now().diff(upd, 'hours').hours < 6 : true);",
+    "const autoOn = $getWorkflowStaticData('global').autoReplyOn !== false;",
+    "let decision = 'send';",
+    "if (sent) decision = 'skip_already_sent';",
+    "else if (verified && inbox.ai_may_reply !== true) decision = inbox.ai_blocked_reason === 'ai_switched_off' ? 'skip_auto_off' : (inbox.ai_blocked_reason === 'paused' ? 'skip_paused_before_send' : 'skip_inbox_blocked');",
+    "else if (!autoOn) decision = 'skip_auto_off';",
+    "else if (aiHold) decision = 'skip_paused_before_send';",
+    "else if (r.is_test) decision = 'skip_test';",
+    "else if (!verified) decision = 'skip_inbox_unverified';",
+    "const permission_check = verified ? 'ok' : (code ? 'HTTP ' + code + (code === 200 ? ' invalid response' : '') : 'no response or invalid response');",
+    "return [{ json: { ...r, send_decision: decision, permission_check }, pairedItem: 0 }];",
+  ].join('\n');
+
+  // ------------------------------------------------------------ 4. customer-facing texts: no promise that a person will act
+  const HONESTY = '\n- Never promise or imply that a person or team has been informed, or will call, contact, reply, confirm, send a quotation or follow up. Nothing has been arranged with anyone.';
+  const rewrite = (holder, key, pairs, name) => {
+    for (const [find, replacement] of pairs) {
+      const parts = holder[key].split(find);
+      if (parts.length !== 2) throw new Error('Cannot rewrite ' + name + ': ' + find.slice(0, 60));
+      holder[key] = parts.join(replacement);
+    }
+  };
+  const general = need('AI Assistant').parameters.options;
+  rewrite(general, 'systemMessage', [
+    ['- The pricing plan PDF is sent to the customer automatically, so when they ask about EduPortal you can say: "We have sent you our EduPortal pricing plan. Please share your number of students and our team will contact you." Keep it short.',
+      '- A pricing plan PDF may be sent to the customer automatically; never claim that it was sent. When they ask about EduPortal pricing, give the plan prices above and ask for their number of students. Keep it short.'],
+    ['- For a demo or more details, the team will contact them. EduPortal call/WhatsApp: +92 309 1920 336.', '- For a demo or more details, the customer can call or WhatsApp EduPortal on +92 309 1920 336.'],
+    [' so the team can follow up.', '.'],
+    ['3. Tell the customer the Awan Solutions team will contact them for details.', '3. Answer with the information you have.'],
+    [', or say the team will contact them with details.', '.'],
+    [' and our team will give you an exact quote."', '."'],
+    ['Please share what you need and our team will contact you with a quote."', 'Please tell us what you need."'],
+    ['reply: "Our team will contact you shortly with the details."', 'reply: "Sorry, I do not have that information here."'],
+    ['reply: "Thanks! Our team will check it and get back to you."', 'reply: "Thanks! I cannot read this here. Please describe it in a short text message."'],
+  ], 'AI Assistant');
+  general.systemMessage += '\n\nHONESTY RULE:' + HONESTY;
+  const sales = need('Sales & Lead Agent').parameters.messages.messageValues[0];
+  rewrite(sales, 'message', [
+    ['say the team will contact them to confirm a demo time (never promise a specific time)', 'say the demo request is noted'],
+    ['(the team will confirm it)', '(the exact amount is not available here)'],
+    ['for the setup fee, custom plans or a final quotation, say the team will confirm.', 'for the setup fee, custom plans or a final quotation, say the exact figure is not available here.'],
+  ], 'Sales & Lead Agent');
+  sales.message += HONESTY;
+  const tech = need('Technical Support Agent').parameters.messages.messageValues[0];
+  rewrite(tech, 'message', [['For pricing, say the team will share an accurate quotation.', 'For pricing, say an exact price is not available here.']], 'Technical Support Agent');
+  tech.message += HONESTY;
+
+  patch(need('Clarify or Human Handover'), "isHuman ? 'آپ کا پیغام موصول ہو گیا ہے۔ ہماری ٹیم کا نمائندہ جلد آپ سے رابطہ کرے گا۔'", "isHuman ? 'آپ کا پیغام موصول ہو گیا ہے۔ یہ معاملہ یہاں حل نہیں ہو سکتا۔'");
+  patch(need('Clarify or Human Handover'), "isHuman ? 'Aap ka message mil gaya hai. Hamari team ka numainda jald aap se rabta karega.'", "isHuman ? 'Aap ka message mil gaya hai. Ye masla yahan hal nahi ho sakta.'");
+  patch(need('Clarify or Human Handover'), "isHuman ? 'Thank you for your message. A member of our team will get back to you shortly.'", "isHuman ? 'We have received your message. This cannot be resolved here.'");
+  const NEUTRAL = "const fb = { urdu: 'معذرت، اس وقت آپ کے پیغام کا جواب تیار نہیں ہو سکا۔ براہِ کرم کچھ دیر بعد دوبارہ بھیجیں۔', roman_urdu: 'Maazrat, is waqt aap ke message ka jawab tayyar nahi ho saka. Barah-e-karam kuch dair baad dobara bhejein.', english: 'Sorry, I could not prepare an answer to your message just now. Please send it again in a little while.' };";
+  for (const name of ['Parse Agent Output', 'Wrap General Reply']) {
+    const lines = need(name).parameters.jsCode.split('\n');
+    const at = lines.findIndex((l) => l.startsWith('const fb = {'));
+    if (at < 0) throw new Error('No fallback text in ' + name);
+    lines[at] = NEUTRAL;
+    need(name).parameters.jsCode = lines.join('\n');
+  }
+
+  // ------------------------------------------------------------ 5. escalation outcome is checked, logged and fails loudly
+  link('Log Send Skipped', 'Nora · Needs Inbox Handover?');
+  add({
+    parameters: { mode: 'runOnceForEachItem', jsCode: [
+      "// Success only if the Inbox confirms it. A disabled call passes its input through: that is recorded as NOT sent.",
+      "const p = $('Prepare Outbound Reply').item.json;",
+      "const code = Number($json.statusCode || 0);",
+      "const body = ($json.body && typeof $json.body === 'object') ? $json.body : {};",
+      "let outcome = 'failed';",
+      "if ($json.statusCode === undefined && !$json.error) outcome = 'not_sent';",
+      "else if (code === 200 && body.ok === true && (body.already_with_human === true || (body.escalated === true && body.handover))) outcome = 'recorded';",
+      "const what = { not_sent: 'Inbox handover call is disabled', recorded: 'Inbox recorded the handover (' + String((body.handover && body.handover.assignment) || 'already with a human') + ')', failed: 'Inbox handover FAILED (HTTP ' + (code || 'no response') + (body.escalated === true ? ', AI paused but no handover record' : '') + ')' }[outcome];",
+      "return { json: { outcome, conversation_id: String(p.conversation_id), phone: String(p.phone), message: what + (outcome === 'recorded' ? '. This is a record, not a notification.' : '. No person has been notified.') } };",
+    ].join('\n') },
+    id: 'nora-handover-result', name: 'Nora · Check Escalation Result', type: 'n8n-nodes-base.code', typeVersion: 2, position: [8864, 4000],
+  });
+  const logLike = need('Log Send Skipped');
+  const row = { conversation_id: '={{ $json.conversation_id }}', phone: '={{ $json.phone }}', direction: 'escalation', agent: 'nora', intent: '', language: '', message: '={{ $json.message }}', reply: '',
+    status: "={{ 'escalation_' + $json.outcome }}", created_at: "={{ $now.setZone('Asia/Karachi').toISO() }}" };
+  add({
+    parameters: { ...clone(logLike.parameters), columns: { ...clone(logLike.parameters.columns), value: row } },
+    id: 'nora-handover-log', name: 'Nora · Log Escalation Outcome', type: logLike.type, typeVersion: logLike.typeVersion, position: [9088, 4000], retryOnFail: true, maxTries: 3, waitBetweenTries: 2000,
+  });
+  add({
+    parameters: { conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose', version: 2 }, combinator: 'and', conditions: [{ id: 'nora-handover-failed',
+      leftValue: "={{ $('Nora · Check Escalation Result').item.json.outcome === 'failed' }}", rightValue: '', operator: { type: 'boolean', operation: 'true', singleValue: true } }] }, looseTypeValidation: true, options: {} },
+    id: 'nora-handover-failed-if', name: 'Nora · Escalation Failed?', type: 'n8n-nodes-base.if', typeVersion: 2.2, position: [9312, 4000],
+  });
+  add({
+    parameters: { errorMessage: "={{ 'Nora escalation for conversation ' + $('Nora · Check Escalation Result').item.json.conversation_id + ': ' + $('Nora · Check Escalation Result').item.json.message }}" },
+    id: 'nora-handover-error', name: 'Nora · Escalation Error', type: 'n8n-nodes-base.stopAndError', typeVersion: 1, position: [9536, 4000],
+  });
+  link('Nora · Escalate in Inbox', 'Nora · Check Escalation Result');
+  link('Nora · Check Escalation Result', 'Nora · Log Escalation Outcome');
+  link('Nora · Log Escalation Outcome', 'Nora · Escalation Failed?');
+  link('Nora · Escalation Failed?', 'Nora · Escalation Error');
+
+  // ------------------------------------------------------------ 6. the EduPortal PDF goes straight to Meta: same permission, checked right before it
+  const pdfOut = wf.connections['EduPortal PDF Check'].main[0];
+  if (pdfOut.length !== 1 || pdfOut[0].node !== 'Send EduPortal PDF') throw new Error('Unexpected PDF path: ' + JSON.stringify(pdfOut));
+  pdfOut[0].node = 'Nora · PDF Permission Check';
+  inboxAction('Nora · PDF Permission Check', 'nora-pdf-permission-check', [3600, 1150], permissionBody("$('Check Auto Mode').first().json.conversation_id"), retry);
+  add({
+    parameters: { jsCode: [
+      "// FAIL CLOSED. Passes the PDF item (with its binary) on only when the Inbox explicitly allows the AI right now.",
+      "const probe = $input.first().json || {};",
+      "const ev = $('Check Auto Mode').first().json;",
+      "const code = Number(probe.statusCode || 0);",
+      "const inbox = (probe.body && typeof probe.body === 'object') ? probe.body : {};",
+      "const verified = code === 200 && inbox.ok === true && typeof inbox.ai_may_reply === 'boolean';",
+      "const sd = $getWorkflowStaticData('global');",
+      "if (verified && inbox.ai_may_reply === true && sd.autoReplyOn !== false) return $('EduPortal PDF Check').all();",
+      "if (sd.eduPdfSent) delete sd.eduPdfSent[ev.phone]; // not sent: do not count it against the once-per-24h limit",
+      "const verdict = verified ? 'blocked' : 'unverified';",
+      "const permission_check = verified ? 'ok' : (code ? 'HTTP ' + code : 'no response or invalid response');",
+      "return [{ json: { verdict, permission_check, conversation_id: String(ev.conversation_id), phone: String(ev.phone), message: 'EduPortal PDF NOT sent: ' + (verified ? 'the Inbox does not allow the AI here' : 'Inbox permission check failed (' + permission_check + ')') } }];",
+    ].join('\n') },
+    id: 'nora-pdf-permission-gate', name: 'Nora · PDF Permission Gate', type: 'n8n-nodes-base.code', typeVersion: 2, position: [3660, 1150],
+  });
+  const flag = (id, name, expression, position) => add({
+    parameters: { conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose', version: 2 }, combinator: 'and', conditions: [{ id: id + '-c',
+      leftValue: expression, rightValue: '', operator: { type: 'boolean', operation: 'true', singleValue: true } }] }, looseTypeValidation: true, options: {} },
+    id, name, type: 'n8n-nodes-base.if', typeVersion: 2.2, position,
+  });
+  flag('nora-pdf-blocked-if', 'Nora · PDF Blocked?', '={{ !!$json.verdict }}', [3720, 1150]);
+  const pdfRow = { conversation_id: '={{ $json.conversation_id }}', phone: '={{ $json.phone }}', direction: 'system', agent: 'nora', intent: '', language: '', message: '={{ $json.message }}', reply: '',
+    status: "={{ 'pdf_' + $json.verdict }}", created_at: "={{ $now.setZone('Asia/Karachi').toISO() }}" };
+  add({
+    parameters: { ...clone(logLike.parameters), columns: { ...clone(logLike.parameters.columns), value: pdfRow } },
+    id: 'nora-pdf-blocked-log', name: 'Nora · Log PDF Blocked', type: logLike.type, typeVersion: logLike.typeVersion, position: [3780, 1060], retryOnFail: true, maxTries: 3, waitBetweenTries: 2000, onError: 'continueRegularOutput',
+  });
+  link('Nora · PDF Permission Check', 'Nora · PDF Permission Gate');
+  link('Nora · PDF Permission Gate', 'Nora · PDF Blocked?');
+  link('Nora · PDF Blocked?', 'Nora · Log PDF Blocked', 0);
+  link('Nora · PDF Blocked?', 'Send EduPortal PDF', 1);
+
+  // A failed permission check becomes a visible execution error, raised only after the text path has finished.
+  flag('nora-permission-failed-if', 'Nora · Permission Check Failed?',
+    "={{ $('Final Send Gate').item.json.send_decision === 'skip_inbox_unverified' || ($('Nora · PDF Permission Gate').isExecuted && $('Nora · PDF Permission Gate').first().json.verdict === 'unverified') }}", [8416, 4400]);
+  add({
+    parameters: { errorMessage: "={{ 'Inbox permission check failed for conversation ' + $('Prepare Outbound Reply').item.json.conversation_id + ': ' + ($('Final Send Gate').item.json.send_decision === 'skip_inbox_unverified' ? 'reply NOT sent (' + $('Final Send Gate').item.json.permission_check + ')' : 'PDF NOT sent (' + $('Nora · PDF Permission Gate').first().json.permission_check + ')') }}" },
+    id: 'nora-permission-error', name: 'Nora · Permission Check Error', type: 'n8n-nodes-base.stopAndError', typeVersion: 1, position: [8640, 4400],
+  });
+  link('Save Conversation State', 'Nora · Permission Check Failed?');
+  link('Log Send Skipped', 'Nora · Permission Check Failed?');
+  link('Nora · Permission Check Failed?', 'Nora · Permission Check Error');
+
   addTaskBranch(wf, taskWorkflow, { add, link, headerAuth, openAi, model });
   wf.active = false; // importing must never switch anything on by itself
   return wf;
+}
+
+/** Changes one code node of the source. Fails if the expected text is not there exactly once. */
+function patch(node, find, replacement) {
+  const parts = node.parameters.jsCode.split(find);
+  if (parts.length !== 2) throw new Error('Cannot patch ' + node.name);
+  node.parameters.jsCode = parts.join(replacement);
 }
 
 /** The internal Command Center task branch: own webhook (shipped disabled), own dedup table, no edge to any customer node. */
@@ -210,7 +395,7 @@ function addTaskBranch(wf, task, { add, link, headerAuth, openAi, model }) {
 
 const serialize = (wf) => JSON.stringify(wf, null, 2) + '\n';
 
-module.exports = { build, findSource, serialize, OUTPUT, TASK_FILE, TASK_PREFIX };
+module.exports = { SOURCE_SHA256, build, findSource, serialize, OUTPUT, TASK_FILE, TASK_PREFIX };
 
 if (require.main === module) {
   const { file, wf } = findSource(process.argv[2]);

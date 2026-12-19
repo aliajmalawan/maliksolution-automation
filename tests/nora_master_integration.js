@@ -9,7 +9,7 @@
 'use strict';
 const fs = require('fs');
 const crypto = require('crypto');
-const { build, findSource, serialize, OUTPUT, TASK_PREFIX } = require('../scripts/build_nora_master');
+const { build, findSource, serialize, OUTPUT, TASK_PREFIX, SOURCE_SHA256 } = require('../scripts/build_nora_master');
 
 const { file: sourceFile, wf: source } = findSource(process.argv[2]);
 const sha = () => crypto.createHash('sha256').update(fs.readFileSync(sourceFile)).digest('hex');
@@ -23,9 +23,19 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // ====================================================================== static checks
 g('Preservation');
-t(source.nodes.length === 189, 'source export has 189 nodes');
-t(wf.nodes.length === 233, 'integrated workflow has 233 nodes (189 + 6 customer branch + 38 task branch)');
-t(source.nodes.every((n) => same(n, node.get(n.name))), 'all 189 original nodes are identical (parameters, ids, credentials, positions)');
+t(source.nodes.length === 189 && before === SOURCE_SHA256, 'source is the pinned 189-node export (SHA-256)');
+const os = require('os'), path = require('path');
+const tampered = path.join(os.tmpdir(), 'nora-tampered-' + process.pid + '.json');
+fs.writeFileSync(tampered, fs.readFileSync(sourceFile, 'utf8') + ' ');
+let refused = false; try { findSource(tampered); } catch (e) { refused = /pinned/.test(e.message); } finally { fs.unlinkSync(tampered); }
+t(refused, 'an export that differs by one byte is refused by the build');
+t(wf.nodes.length === 244, 'integrated workflow has 244 nodes (189 + 17 customer branch + 38 task branch)');
+const edited = source.nodes.filter((n) => !same(n, node.get(n.name))).map((n) => n.name).sort();
+const CHANGED = ['AI Assistant', 'Clarify or Human Handover', 'Final Send Gate', 'Parse Agent Output', 'Sales & Lead Agent', 'Technical Support Agent', 'Wrap General Reply'];
+t(same(edited, CHANGED), 'only the seven documented original nodes changed: ' + edited.join(', '));
+const stripCode = (n) => ({ ...n, parameters: { ...n.parameters, jsCode: '', options: n.parameters.options && { ...n.parameters.options, systemMessage: '' }, messages: '' } });
+t(edited.every((name) => same(stripCode(source.nodes.find((n) => n.name === name)), stripCode(node.get(name)))), 'in those only JavaScript or prompt text changed');
+t(source.nodes.filter((n) => n.name.startsWith('Hira')).every((n) => same(n, node.get(n.name))), 'all Hira nodes are identical');
 t(same(wf.settings, source.settings), 'workflow settings are unchanged');
 const changed = [];
 for (const [from, types] of Object.entries(source.connections)) {
@@ -34,7 +44,8 @@ for (const [from, types] of Object.entries(source.connections)) {
     if ((wf.connections[from]?.[type] || []).length !== outputs.length) changed.push(from + ' (outputs)');
   }
 }
-t(same(changed.sort(), ['Route to Agent#0', 'Save Conversation State#0']), 'only two original connections changed: ' + changed.join(', '));
+t(same(changed.sort(), ['EduPortal PDF Check#0', 'Log Send Skipped#0', 'Re-check Pause State#0', 'Route to Agent#0', 'Save Conversation State#0']), 'only five original connections changed: ' + changed.join(', '));
+t(source.connections['Log Send Skipped'].main[0].every((c) => wf.connections['Log Send Skipped'].main[0].some((d) => same(c, d))), 'Log Send Skipped keeps its old target');
 t(source.connections['Save Conversation State'].main[0].every((c) => wf.connections['Save Conversation State'].main[0].some((d) => same(c, d))), 'Save Conversation State keeps all its old targets');
 t(node.get('Inbox Webhook').parameters.path === 'awan-inbox-csr-events', 'Inbox webhook path unchanged');
 t(node.get('WhatsApp Trigger').disabled === true, 'WhatsApp Trigger stays disabled');
@@ -101,7 +112,7 @@ function insert(world, table, row) { const r = { id: ++world.rowId, createdAt: i
  * opt.enable = node names to treat as enabled.
  */
 function run(world, start, input, opt = {}) {
-  const log = { ran: [], llm: [], http: [], meta: [], error: null, waits: [] };
+  const log = { ran: [], llm: [], http: [], meta: [], metaItems: [], error: null, waits: [] };
   const out = {}, runIndex = {};
   const execId = 'sim-' + (++world.exec);
   const $ = (name) => {
@@ -204,7 +215,7 @@ function run(world, start, input, opt = {}) {
           } else outputs = [[{ json: agent ? { output: answer } : { text: answer } }]];
           break;
         }
-        case 'n8n-nodes-base.whatsApp': log.meta.push(name); outputs = [[{ json: { messages: [{ id: 'wamid.sim' }] } }]]; break;
+        case 'n8n-nodes-base.whatsApp': log.meta.push(name); log.metaItems.push(items[0]); outputs = [[{ json: { messages: [{ id: 'wamid.sim' }] } }]]; break;
         case 'n8n-nodes-base.gmail': break;
         default: throw new Error('node type not simulated: ' + n.type);
       }
@@ -231,16 +242,19 @@ const event = (text, over = {}) => ({ body: { contract_version: 1, event_id: 'ev
   phone: PHONE, contact_name: 'Test Person', message: { id: 1, wamid: 'wamid.in.' + seq, type: 'text', text }, ...over } });
 const returning = () => { const w = newWorld(); insert(w, 'whatsapp_welcomed_contacts', { wa_id: PHONE }); return w; };
 const answer = (over = {}) => JSON.stringify({ reply: 'TEST REPLY', escalate_to_human: false, urgent: false, ticket: { create: false }, lead: { create: false }, ...over });
-const llm = ({ route = 'csr', language = 'english', nora = answer(), sales, tech } = {}) => (name) => {
+const llm = ({ route = 'csr', language = 'english', nora = answer(), sales, tech, general } = {}) => (name) => {
   if (name === 'Intent Router (AI)') return route instanceof Error ? route : JSON.stringify({ language, intent: 'test_intent', route, priority: 'medium', confidence: 0.9 });
   if (name === 'Nora · CSR Agent') return nora;
   if (name === 'Sales & Lead Agent') return sales ?? answer();
   if (name === 'Technical Support Agent') return tech ?? answer();
-  if (name === 'AI Assistant') return 'General answer';
+  if (name === 'AI Assistant') return general ?? 'General answer';
   return null;
 };
-const http = ({ knowledge = { statusCode: 200, body: { ok: true, found: true, entries: [{ title: 'Fee vouchers', answer: 'APPROVED-FACT-123' }] } }, reply = { statusCode: 200, body: { ok: true, message_id: 5 } } } = {}) => (name, req) => {
+const http = ({ pdfInbox, inbox = { statusCode: 200, body: { ok: true, ai_may_reply: true } }, escalate = { statusCode: 200, body: { ok: true, escalated: true, handover: { assignment: 'queued' } } }, knowledge = { statusCode: 200, body: { ok: true, found: true, entries: [{ title: 'Fee vouchers', answer: 'APPROVED-FACT-123' }] } }, reply = { statusCode: 200, body: { ok: true, message_id: 5 } } } = {}) => (name, req) => {
   if (name === 'Nora · Knowledge Search') return knowledge;
+  if (name === 'Nora · Inbox Pause Check') return inbox;
+  if (name === 'Nora · PDF Permission Check') return pdfInbox === undefined ? inbox : pdfInbox;
+  if (name === 'Nora · Escalate in Inbox') return escalate;
   if (req.url.endsWith('/api/n8n/reply')) return reply;
   return null;
 };
@@ -263,7 +277,7 @@ for (const [language, text] of [['urdu', 'فیس واؤچر کیسے پرنٹ ک
   t(r.llm.at(-1).prompt.includes('Customer language: ' + language) && r.llm.at(-1).prompt.includes(text) && r.sent.length === 1, language + ': message and language reach Nora unchanged');
   r = send(returning(), event(text), { language, nora: new Error('model down') });
   const script = /[؀-ۿ]/.test(r.sent[0]?.body.text || '');
-  t(r.sent.length === 1 && script === (language === 'urdu') && (language !== 'roman_urdu' || r.sent[0].body.text.startsWith('Shukriya')), language + ': model failure gives a holding reply in the same language');
+  t(r.sent.length === 1 && script === (language === 'urdu') && (language !== 'roman_urdu' || r.sent[0].body.text.startsWith('Maazrat')), language + ': model failure gives a holding reply in the same language');
 }
 
 g('Other routes are unchanged');
@@ -272,30 +286,132 @@ for (const [route, agent] of [['sales', 'Sales & Lead Agent'], ['tech', 'Technic
   t(!r.error && same(agents(r), agent ? [agent] : []) && !r.did('Nora · Knowledge Search') && r.sent.length === 1, `${route} -> ${agent || 'clarification reply'}, Nora not involved ${r.error || ''}`);
 }
 
-g('Human escalation (Hira)');
-w = returning();
-r = send(w, event('I want to talk to a human'), { nora: answer({ escalate_to_human: true }) });
-const ho = w.tables.csr_handovers || [];
-t(!r.error && r.sent.length === 1 && ho.some((h) => h.status === 'mock_simulated' && h.real_assignment === 'false'), 'CSR escalation reaches the existing Hira flow (still MOCK: no real assignment) ' + (r.error || ''));
-t(r.did('Nora · Needs Inbox Handover?') && r.called('Nora · Escalate in Inbox').length === 0, 'with the handover node disabled, nothing is paused in the Inbox');
-r = send(returning(), event('refund now'), { nora: answer({ escalate_to_human: true }) }, {}, { enable: ['Nora · Escalate in Inbox'] });
-const esc = r.called('Nora · Escalate in Inbox')[0];
-t(esc?.body.action === 'escalate' && esc.body.params.conversation_id === 900 && r.http.indexOf(r.sent[0]) < r.http.indexOf(esc), 'when enabled: escalate is called once, after the reply was delivered');
-r = send(returning(), event('price?'), { route: 'sales', sales: answer({ escalate_to_human: true }) }, {}, { enable: ['Nora · Escalate in Inbox'] });
+g('Human escalation and Inbox handover');
+const ENABLE = { enable: ['Nora · Escalate in Inbox'] };
+const esc = (over) => ({ nora: answer({ escalate_to_human: true }), ...over });
+const trail = (x) => (x.tables.csr_activity_log || []).filter((row) => row.direction === 'escalation');
+w = returning(); r = send(w, event('I want to talk to a human'), esc());
+t(!r.error && r.sent.length === 1 && (w.tables.csr_handovers || []).some((h) => h.status === 'mock_simulated' && h.real_assignment === 'false'), 'CSR escalation still reaches the existing Hira flow (MOCK) ' + (r.error || ''));
+t(r.called('Nora · Escalate in Inbox').length === 0 && trail(w)[0]?.status === 'escalation_not_sent' && /No person has been notified/.test(trail(w)[0].message), 'handover node disabled: recorded as NOT sent, nobody notified, no error');
+w = returning(); r = send(w, event('refund now'), esc(), {}, ENABLE);
+let call = r.called('Nora · Escalate in Inbox');
+t(!r.error && call.length === 1 && call[0].body.action === 'escalate' && call[0].body.params.conversation_id === 900 && r.http.indexOf(r.sent[0]) < r.http.indexOf(call[0]) && trail(w)[0]?.status === 'escalation_recorded' && /not a notification/.test(trail(w)[0].message), 'enabled + success: one call after the reply, recorded as a record, not a notification ' + (r.error || ''));
+for (const [label, escalate] of [['HTTP 500', { statusCode: 500, body: {} }], ['HTTP 401', { statusCode: 401, body: {} }], ['network error', new Error('ETIMEDOUT')], ['200 ok:false', { statusCode: 200, body: { ok: false } }], ['paused but no handover record', { statusCode: 200, body: { ok: true, escalated: true, handover: null } }]]) {
+  w = returning(); r = send(w, event('refund now'), esc(), { escalate }, ENABLE);
+  t(/escalation .*FAILED.*No person has been notified/.test(r.error || '') && trail(w)[0]?.status === 'escalation_failed' && r.sent.length === 1 && log_status(w).includes('ok'), label + ': execution fails visibly and is logged; the delivered reply and its log stay');
+}
+for (const [label, reply] of [['reply 502', { statusCode: 502, body: { ok: false } }], ['24h window closed', { statusCode: 422, body: { window_closed: true } }]]) {
+  r = send(returning(), event('help'), esc(), { reply }, ENABLE);
+  t(!r.error && r.called('Nora · Escalate in Inbox').length === 1, label + ': the undelivered escalation is still handed over');
+  r = send(returning(), event('help'), esc(), { reply, escalate: { statusCode: 500, body: {} } }, ENABLE);
+  t(/FAILED/.test(r.error || ''), label + ' + escalate 500: visible failure');
+}
+r = send(returning(), event('help'), esc(), { reply: { statusCode: 409, body: { reason: 'paused' } } }, ENABLE);
+t(r.called('Nora · Escalate in Inbox').length === 0, 'reply refused as paused: no handover call (a human already has it)');
+r = send(returning(), event('price?'), { route: 'sales', sales: answer({ escalate_to_human: true }) }, {}, ENABLE);
 t(r.called('Nora · Escalate in Inbox').length === 0, 'a sales escalation does not trigger the CSR handover');
 
-g('AI pause and human takeover');
-const paused = (by, ageHours = 0) => { const x = returning(); insert(x, 'csr_conversations', { conversation_id: '900', phone: PHONE, ai_paused: 'true', paused_by: by, updated_at: new Date(Date.now() - ageHours * 36e5).toISOString() }); return x; };
-w = paused('ai_handover'); r = send(w, event('hello again'));
-t(r.llm.length === 0 && r.sent.length === 0 && log_status(w).includes('skipped_human_takeover'), 'recent AI handover: no model call, no reply');
-w = returning(); w.staticData.autoReplyOn = false; r = send(w, event('hello'));
-t(r.llm.length === 0 && r.sent.length === 0 && log_status(w).includes('skipped_auto_off'), 'auto replies off: no model call, no reply');
-w = returning(); r = send(w, event('fee issue'), { nora: answer({ escalate_to_human: true }) }, { reply: { statusCode: 409, body: { ok: false, reason: 'paused' } } });
-t(!r.error && r.sent.length === 1 && log_status(w).includes('refused_paused') && !(w.tables.csr_handovers || []).length && !(w.tables.csr_outbox || []).length, 'PHP says paused (409): logged, no retry, no outbox marker, no Hira handover');
-for (const [by, age] of [['Some Agent', 0], ['ai_handover', 24]]) {
-  w = paused(by, age); r = send(w, event('hello'));
-  t(r.sent.length === 0 && log_status(w).includes('skip_paused_before_send'), `KNOWN PRE-EXISTING BUG kept: paused_by="${by}" age ${age}h -> answer generated but Final Send Gate never sends it`);
+g('No claim of human notification');
+const prompt = node.get('Nora · CSR Agent').parameters.messages.messageValues[0].message;
+t(!/team will follow up|handles these/i.test(prompt) && /Never say or imply that a person, team or Hira has been informed/.test(prompt), 'Nora prompt forbids claiming or promising human action (model compliance needs a live test)');
+const PROMISE = /(team|someone) (will|can|may)|we (will|may)|will (contact|call|reply|get back|confirm|follow|give|check)|get back to you|shortly|numainda|jald|rabta karega|ٹیم|جلد|رابطہ کرے/i;
+for (const language of ['english', 'roman_urdu', 'urdu']) {
+  for (const [label, l] of [
+    ['Nora failure', { nora: new Error('down') }], ['Nora invalid JSON', { nora: 'oops' }],
+    ['Sales failure (Parse Agent Output)', { route: 'sales', sales: 'oops' }], ['Technical failure (Parse Agent Output)', { route: 'tech', tech: 'oops' }],
+    ['General failure (Wrap General Reply)', { route: 'general', general: '' }],
+    ['router asks for a human (Clarify or Human Handover)', { route: 'human' }], ['router failure (Clarify or Human Handover)', { route: new Error('down') }], ['clarification question', { route: 'clarify' }],
+  ]) {
+    r = send(returning(), event('problem', { message: { id: 1, wamid: 'wamid.p.' + (++seq), type: 'text', text: language === 'urdu' ? 'مسئلہ' : 'problem' } }), { language, ...l });
+    const text = r.sent[0]?.body.text || '';
+    t(!r.error && r.sent.length === 1 && text.length > 20 && !PROMISE.test(text) && /[؀-ۿ]/.test(text) === (language === 'urdu'), language + ': ' + label + ' promises nothing and keeps the language ' + (r.error || text.slice(0, 60)));
+  }
 }
+const active = (n) => !n.disabled && !n.name.startsWith(TASK_PREFIX);
+const promptOf = (n) => [n.parameters.options?.systemMessage, ...(n.parameters.messages?.messageValues || []).map((v) => v.message)].filter(Boolean).join('\n');
+for (const name of ['AI Assistant', 'Sales & Lead Agent', 'Technical Support Agent', 'Nora · CSR Agent']) {
+  const lines = promptOf(node.get(name)).split('\n').filter((line) => !/never (say|promise|claim)/i.test(line));
+  const hits = lines.filter((line) => /team (will|can|may)|will (contact|call|get back|confirm|follow)|say the team/i.test(line));
+  t(hits.length === 0 && /Never (say or imply|promise or imply)/.test(promptOf(node.get(name))), name + ' prompt has no instruction to promise human action ' + hits.join(' | ').slice(0, 120));
+}
+
+g('Fail-closed permission gate');
+const withRow = (by, ageHours = 0, updated) => { const x = returning(); insert(x, 'csr_conversations', { conversation_id: '900', phone: PHONE, ai_paused: 'true', paused_by: by, updated_at: updated ?? new Date(Date.now() - ageHours * 36e5).toISOString() }); return x; };
+const may = { statusCode: 200, body: { ok: true, ai_may_reply: true } };
+const no = (reason) => ({ statusCode: 200, body: { ok: true, ai_may_reply: false, ai_blocked_reason: reason } });
+const BROKEN = [['timeout', new Error('ETIMEDOUT')], ['network failure', new Error('ECONNREFUSED')], ['HTTP 401', { statusCode: 401, body: { error: 'x' } }], ['HTTP 404', { statusCode: 404, body: {} }],
+  ['HTTP 500', { statusCode: 500, body: {} }], ['invalid JSON', { statusCode: 200, body: '<html>' }], ['missing ai_may_reply', { statusCode: 200, body: { ok: true } }],
+  ['string "true"', { statusCode: 200, body: { ok: true, ai_may_reply: 'true' } }], ['number 1', { statusCode: 200, body: { ok: true, ai_may_reply: 1 } }], ['ok:false with true', { statusCode: 200, body: { ok: false, ai_may_reply: true } }]];
+for (const [label, inbox] of BROKEN) {
+  for (const [state, make] of [['normal chat', returning], ['agent pause row', () => withRow('Some Agent', 1)], ['expired AI handover', () => withRow('ai_handover', 24)]]) {
+    const x = make(); const y = send(x, event('secret words'), {}, { inbox });
+    t(y.sent.length === 0 && log_status(x).includes(state === 'fresh' ? '' : 'skip_inbox_unverified') && /^Inbox permission check failed for conversation 900: reply NOT sent/.test(y.error || ''), label + ', ' + state + ': blocked with a visible error ' + (y.error || ''));
+    t(!(y.error || '').includes(PHONE) && !(y.error || '').includes('secret words'), label + ', ' + state + ': the error carries no customer data');
+  }
+}
+const gate = (label, make, inbox, expectSent, status) => {
+  const x = make(); const y = send(x, event('hello'), {}, { inbox });
+  t(!y.error && y.sent.length === (expectSent ? 1 : 0) && (!status || log_status(x).includes(status)), label + (y.error ? ' :: ' + y.error : ''));
+};
+gate('explicit ai_may_reply=true: replies', returning, may, true);
+gate('explicit ai_may_reply=false: blocked', returning, no('something'), false, 'skip_inbox_blocked');
+for (const by of ['agent_reply', 'Some Agent', 'human']) gate('human-agent pause (' + by + '): blocked', () => withRow(by, 48), no('paused'), false, 'skip_paused_before_send');
+gate('active human takeover known only to the Inbox: blocked', returning, no('paused'), false, 'skip_paused_before_send');
+gate('resumed in the Inbox (old agent row, explicit true): replies', () => withRow('agent_reply', 1), may, true);
+gate('fresh AI handover: blocked even with true', () => withRow('ai_handover', 1), may, false);
+gate('expired AI handover + true: replies', () => withRow('ai_handover', 7), may, true);
+gate('expired AI handover + takeover: blocked', () => withRow('ai_handover', 24), no('paused'), false, 'skip_paused_before_send');
+gate('global AI Auto Reply OFF in the Inbox: blocked', returning, no('ai_switched_off'), false, 'skip_auto_off');
+w = returning(); w.staticData.autoReplyOn = false; r = send(w, event('hello'));
+t(r.sent.length === 0 && log_status(w).includes('skipped_auto_off'), 'n8n "auto off": blocked');
+r = send(returning(), event('test event', { is_test: true }), {}, { inbox: new Error('x') });
+t(!r.error && r.sent.length === 0, 'test events are never sent and raise no permission error');
+for (const route of ['sales', 'tech', 'general', 'clarify']) {
+  t(send(returning(), event('x'), { route }, { inbox: no('paused') }).sent.length === 0 && send(returning(), event('x'), { route }, { inbox: new Error('x') }).sent.length === 0, route + ' route obeys the same gate');
+}
+r = send(newWorld(), event('hello'), {}, { inbox: new Error('x') });
+t(r.sent.length === 0 && /permission check failed/.test(r.error || ''), 'the welcome message obeys the same gate');
+r = send(returning(), event('hello'));
+call = r.called('Nora · Inbox Pause Check')[0];
+t(call?.body.action === 'csr_context' && call.body.params.conversation_id === 900 && r.http.indexOf(call) === r.http.indexOf(r.sent[0]) - 1, 'the permission check is the request immediately before the send');
+w = returning(); const ev409 = event('paused meanwhile');
+r = send(w, ev409, {}, { reply: { statusCode: 409, body: { ok: false, reason: 'paused' } } });
+let again = send(w, ev409);
+t(!r.error && r.sent.length === 1 && again.sent.length === 0 && !(w.tables.csr_processed_events || []).some((x) => x.event_id === ev409.body.event_id + ':reply') && !(w.tables.csr_outbox || []).length, 'PHP 409: one attempt, no retry, no sent marker, no outbox row');
+t(log_status(w).includes('refused_paused') && !(w.tables.csr_handovers || []).length, 'PHP 409: logged, no Hira handover');
+
+g('EduPortal PDF (direct to Meta)');
+const price = () => event('what is the price of eduportal?');
+const PDF = 'Send EduPortal PDF';
+w = returning(); r = send(w, price());
+const item = r.metaItems[r.meta.indexOf(PDF)];
+t(!r.error && r.meta.filter((n) => n === PDF).length === 1 && item?.binary?.data?.mimeType === 'application/pdf' && item.binary.data.data.length > 1000 && item.json.to === PHONE, 'allowed: PDF sent once with its attachment and number ' + (r.error || ''));
+t(r.called('Nora · PDF Permission Check')[0]?.body.action === 'csr_context' && r.ran.indexOf('Nora · PDF Permission Check') < r.ran.indexOf(PDF), 'permission is checked before the PDF');
+t(send(w, price()).meta.includes(PDF) === false, 'still at most once per 24 h per customer');
+for (const [label, inbox] of [['paused by a human', no('paused')], ['master switch off', no('ai_switched_off')]]) {
+  w = returning(); r = send(w, price(), {}, { inbox });
+  t(!r.error && !r.meta.includes(PDF) && r.sent.length === 0 && log_status(w).includes('pdf_blocked'), label + ': no PDF, logged');
+  t(send(w, price()).meta.includes(PDF), label + ': the blocked PDF does not use up the 24 h allowance');
+}
+w = returning(); r = send(w, price(), {}, { inbox: may, pdfInbox: no('paused') });
+t(!r.meta.includes(PDF) && r.sent.length === 1, 'takeover seen at PDF time: no PDF (text reply judged by its own check)');
+for (const [label, broken] of BROKEN) {
+  w = returning(); r = send(w, price(), {}, { inbox: may, pdfInbox: broken });
+  t(!r.meta.includes(PDF) && r.sent.length === 1 && log_status(w).includes('pdf_unverified') && /PDF NOT sent/.test(r.error || '') && !(r.error || '').includes(PHONE), 'PDF check ' + label + ': no PDF, text reply still sent, visible error');
+}
+for (const [label, make] of [['fresh AI handover', () => withRow('ai_handover', 1)], ['n8n auto off', () => { const x = returning(); x.staticData.autoReplyOn = false; return x; }]]) {
+  t(!send(make(), price()).meta.includes(PDF), label + ': no PDF');
+}
+
+g('Every customer messaging path');
+const reach = new Set();
+const walk = (name) => { if (reach.has(name)) return; reach.add(name); for (const list of wf.connections[name]?.main || []) for (const c of list || []) walk(c.node); };
+wf.nodes.filter((n) => /Trigger|webhook$/i.test(n.type) && !n.disabled && !n.name.startsWith(TASK_PREFIX)).forEach((n) => walk(n.name));
+const toolSenders = wf.nodes.filter((n) => !n.disabled && /whatsAppTool$/.test(n.type)).map((n) => n.name);
+const senders = wf.nodes.filter((n) => !n.disabled && reach.has(n.name) && (/\.whatsApp$/.test(n.type) || String(n.parameters.url || '').endsWith('/api/n8n/reply'))).map((n) => n.name).sort();
+t(same(senders, ['Notify Owner Follow-up Result', 'Send EduPortal PDF', 'Send Follow-up Ack', 'Send Follow-up via Inbox', 'Send Owner Reply via Inbox', 'Send Reply via Inbox API']), 'reachable send nodes are the audited set: ' + senders.join(', '));
+t(senders.filter((n) => n !== PDF).every((n) => String(node.get(n).parameters.url).endsWith('/api/n8n/reply')), 'all except the PDF go through /api/n8n/reply, which enforces pause and the master switch in PHP');
+t(same(toolSenders, ['send_whatsapp_message']), 'the one remaining direct-Meta sender is the owner-only assistant tool (not gated, documented)');
 
 g('Duplicates');
 w = returning(); const ev = event('same event');
@@ -334,7 +450,6 @@ t(!r.error && r.sent.length === 1 && log_status(w).includes('failed_whatsapp_sen
 g('Final Send Gate');
 w = returning(); r = send(w, event('test flag', { is_test: true }));
 t(r.sent.length === 0 && log_status(w).includes('skip_test'), 'test events are never sent');
-t(same(node.get('Final Send Gate'), source.nodes.find((n) => n.name === 'Final Send Gate')), 'Final Send Gate node is the original one');
 
 // ====================================================================== task branch
 g('Task branch (run as if its webhook were enabled)');

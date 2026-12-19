@@ -17,7 +17,8 @@ Scope: local files only. n8n, production, the database and every external API we
 - **Task callback** `POST /api/n8n/agent-task` (`AiAgentService::handleApi`). Task URL config rejects the Master path.
 - **Migration 036**: one `ai_agents` row, `nora-ai-csr`. It does not put Nora into any messaging path.
 
-## 3. Findings in the existing Master (not changed by this work)
+## 3. Findings in the existing Master
+(Finding 1 is fixed in the integrated file: the send decision is now fail-closed on the Inbox answer. The direct-to-Meta EduPortal PDF, which skipped the Inbox, is gated the same way. The live Master is unchanged.)
 1. **Pause gates disagree.** `Build Conversation Context` honours only `ai_handover` pauses younger than 6 h; `Final Send Gate` blocks on any latest `ai_paused=true` row, forever. The answer is generated and never sent. The 18 Dec data-table backup had 1 such conversation out of 16.
 2. **Hira handover is mock.** `assign_mode=mock`; the live node is disabled and calls `assign_conversation`, which PHP does not have.
 3. **Escalation does not pause the AI.** `Save Conversation State` always writes `ai_paused=false`, although the handover email text says AI is paused (those Gmail nodes are disabled).
