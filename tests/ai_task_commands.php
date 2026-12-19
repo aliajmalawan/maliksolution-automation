@@ -525,7 +525,7 @@ g('Nora AI (nora-ai-csr): AI Customer Support employee, separate from Hira');
 $nora = $all("SELECT * FROM ai_agents WHERE slug='nora-ai-csr'"); $NORA = (int)($nora[0]['id'] ?? 0);
 $exec("INSERT IGNORE INTO ai_agents (slug,name,role,department,platform,status,sort,created_at) VALUES ('hira-csr-agent','Hira CSR Agent','Customer Support Representative','Customer Support','n8n','active',100,NOW())");   // production has this record; the fresh test database does not
 $hira0 = $all("SELECT * FROM ai_agents WHERE slug IN ('hira-csr-agent','whatsapp-ai') ORDER BY id");
-t(count($nora) === 1 && $nora[0]['name'] === 'Nora AI' && $nora[0]['department'] === 'Customer Support' && $nora[0]['platform'] === 'n8n' && $nora[0]['source'] === null, 'migration 036 created Nora AI: Customer Support, n8n, no source (status is checked in migration_check)');
+t(count($nora) === 1 && $nora[0]['name'] === 'Nora AI' && $nora[0]['department'] === 'Customer Support' && $nora[0]['platform'] === 'n8n' && $nora[0]['source'] === null, 'migration 036 created Nora AI: Customer Support, n8n, no source (this suite parks non-fixture employees, so status is asserted in migration_check)');
 $pdo->exec("UPDATE ai_agents SET status='active' WHERE id=$NORA");   // the section above parked every non-fixture employee for determinism
 t(in_array('nora-ai-csr', array_column(\App\Services\AiTaskCommandService::candidates(), 'slug'), true), 'Nora is offered by the Command Center as an employee that can take manual tasks');
 $nr = $post('adm', ['instruction' => 'Summarise this support complaint for the team', 'agent_id' => $NORA]); $nu = $nr['json']['command']['uuid'] ?? ''; $nrow = $cmdRow($nu);

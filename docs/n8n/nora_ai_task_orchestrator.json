@@ -34,7 +34,8 @@
         200
       ],
       "parameters": {
-        "jsCode": "// Validates the Command Center event (contract_version 1). Nothing here contacts any system.\nconst ALLOWED_REPORT_HOST = 'inbox.maliksolution.com';   // the secret is only ever sent to this host; change it if the Inbox domain changes\nconst NORA_SLUG = 'nora-ai-csr', NORA_DEPARTMENT = 'Customer Support';\nconst h = $input.item.json.headers || {};\nconst b = $input.item.json.body || {};\nconst bad = (reason) => ({ json: { ok: false, reason } });\nif (b.contract_version !== 1) return bad('unsupported contract_version');\nif (!['ai.task.created', 'ai.task.decision'].includes(b.event_type)) return bad('unsupported event_type');\nconst eventId = String(h['x-awan-event-id'] || b.event_id || '');\nif (!/^[A-Za-z0-9._:-]{8,100}$/.test(eventId)) return bad('missing or invalid event id');\nif (b.event_id && String(b.event_id) !== eventId) return bad('event id mismatch');\nconst t = b.task || {};\nif (!/^[A-Za-z0-9._:-]{1,100}$/.test(String(t.external_id || ''))) return bad('missing or invalid task.external_id');\nconst out = { ok: true, event_id: eventId, event_type: b.event_type, external_id: String(t.external_id),\n  agent_slug: b.agent && b.agent.slug ? String(b.agent.slug) : null, agent_department: b.agent && b.agent.department ? String(b.agent.department) : null,\n  nora: !!(b.agent && b.agent.slug === NORA_SLUG && b.agent.department === NORA_DEPARTMENT),\n  decision: b.decision || null, title: String(t.title || ''), instruction: String(t.instruction || ''), run: t.run || 1 };\nif (b.event_type === 'ai.task.created') {\n  let u; try { u = new URL(String(b.report && b.report.url)); } catch (e) { return bad('missing task report url'); }\n  if (u.protocol !== 'https:' || u.hostname !== ALLOWED_REPORT_HOST || u.username || u.password || !u.pathname.endsWith('/api/n8n/agent-task')) return bad('report url is not the Inbox callback');\n  if (!out.instruction.trim()) return bad('empty instruction');\n  out.report_url = u.toString();\n}\nreturn { json: out };"
+        "jsCode": "// Validates the Command Center event (contract_version 1). Nothing here contacts any system.\nconst ALLOWED_REPORT_HOST = 'inbox.maliksolution.com';   // the secret is only ever sent to this host; change it if the Inbox domain changes\nconst NORA_SLUG = 'nora-ai-csr', NORA_DEPARTMENT = 'Customer Support';\nconst h = $input.item.json.headers || {};\nconst b = $input.item.json.body || {};\nconst bad = (reason) => ({ json: { ok: false, reason } });\nif (b.contract_version !== 1) return bad('unsupported contract_version');\nif (!['ai.task.created', 'ai.task.decision'].includes(b.event_type)) return bad('unsupported event_type');\nconst eventId = String(h['x-awan-event-id'] || b.event_id || '');\nif (!/^[A-Za-z0-9._:-]{8,100}$/.test(eventId)) return bad('missing or invalid event id');\nif (b.event_id && String(b.event_id) !== eventId) return bad('event id mismatch');\nconst t = b.task || {};\nif (!/^[A-Za-z0-9._:-]{1,100}$/.test(String(t.external_id || ''))) return bad('missing or invalid task.external_id');\nconst out = { ok: true, event_id: eventId, event_type: b.event_type, external_id: String(t.external_id),\n  agent_slug: b.agent && b.agent.slug ? String(b.agent.slug) : null, agent_department: b.agent && b.agent.department ? String(b.agent.department) : null,\n  nora: !!(b.agent && b.agent.slug === NORA_SLUG && b.agent.department === NORA_DEPARTMENT),\n  decision: b.decision || null, title: String(t.title || ''), instruction: String(t.instruction || ''), run: t.run || 1 };\nif (b.event_type === 'ai.task.created') {\n  let u; try { u = new URL(String(b.report && b.report.url)); } catch (e) { return bad('missing task report url'); }\n  if (u.protocol !== 'https:' || u.hostname !== ALLOWED_REPORT_HOST || u.username || u.password || !u.pathname.endsWith('/api/n8n/agent-task')) return bad('report url is not the Inbox callback');\n  if (!out.instruction.trim()) return bad('empty instruction');\n  out.report_url = u.toString();\n}\nreturn { json: out };",
+        "mode": "runOnceForEachItem"
       },
       "id": "validate-event"
     },
@@ -96,7 +97,8 @@
         200
       ],
       "parameters": {
-        "jsCode": "// De-duplicate on X-Awan-Event-Id (the app resends the SAME id when a delivery is retried). Works in production (active) executions.\nconst s = $getWorkflowStaticData('global');\ns.seen = s.seen || {};\nconst id = $input.item.json.event_id, now = Date.now();\nfor (const k of Object.keys(s.seen)) if (now - s.seen[k] > 7 * 24 * 3600 * 1000) delete s.seen[k];\nconst duplicate = Object.prototype.hasOwnProperty.call(s.seen, id);\nif (!duplicate) s.seen[id] = now;\nreturn { json: { ...$input.item.json, duplicate } };"
+        "jsCode": "// De-duplicate on X-Awan-Event-Id (the app resends the SAME id when a delivery is retried). Works in production (active) executions.\nconst s = $getWorkflowStaticData('global');\ns.seen = s.seen || {};\nconst id = $input.item.json.event_id, now = Date.now();\nfor (const k of Object.keys(s.seen)) if (now - s.seen[k] > 7 * 24 * 3600 * 1000) delete s.seen[k];\nconst duplicate = Object.prototype.hasOwnProperty.call(s.seen, id);\nif (!duplicate) s.seen[id] = now;\nreturn { json: { ...$input.item.json, duplicate } };",
+        "mode": "runOnceForEachItem"
       },
       "id": "deduplicate-event-id"
     },
@@ -185,7 +187,7 @@
           "conditions": [
             {
               "id": "c3",
-              "leftValue": "={{ $('Validate Event').item.json.event_type }}",
+              "leftValue": "={{ $('Validate Event').first().json.event_type }}",
               "rightValue": "ai.task.created",
               "operator": {
                 "type": "string",
@@ -209,40 +211,6 @@
       "id": "decision-acknowledged"
     },
     {
-      "name": "Report Running",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [
-        1920,
-        200
-      ],
-      "parameters": {
-        "method": "POST",
-        "url": "={{ $('Validate Event').item.json.report_url }}",
-        "authentication": "genericCredentialType",
-        "genericAuthType": "httpHeaderAuth",
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify(Object.assign({ agent: 'nora-ai-csr', external_id: $('Validate Event').item.json.external_id, status: 'running' }, {})) }}",
-        "options": {
-          "timeout": 20000,
-          "response": {
-            "response": {
-              "fullResponse": true,
-              "neverError": true
-            }
-          }
-        }
-      },
-      "credentials": {
-        "httpHeaderAuth": {
-          "id": "REPLACE_WITH_YOUR_CREDENTIAL_ID",
-          "name": "Awan Signature (N8N_WEBHOOK_SECRET)"
-        }
-      },
-      "id": "report-running"
-    },
-    {
       "name": "Validate Nora Agent and Department",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
@@ -261,7 +229,7 @@
           "conditions": [
             {
               "id": "c4",
-              "leftValue": "={{ $('Validate Event').item.json.nora }}",
+              "leftValue": "={{ $('Validate Event').first().json.nora }}",
               "rightValue": true,
               "operator": {
                 "type": "boolean",
@@ -275,48 +243,6 @@
       "id": "validate-nora-agent-and-department"
     },
     {
-      "name": "Approval Check",
-      "type": "n8n-nodes-base.if",
-      "typeVersion": 2,
-      "position": [
-        2400,
-        200
-      ],
-      "parameters": {
-        "conditions": {
-          "options": {
-            "caseSensitive": true,
-            "typeValidation": "loose",
-            "version": 2
-          },
-          "combinator": "and",
-          "conditions": [
-            {
-              "id": "c5",
-              "leftValue": "={{ $('Report Running').item.json.statusCode }}",
-              "rightValue": 200,
-              "operator": {
-                "type": "number",
-                "operation": "equals"
-              }
-            }
-          ]
-        }
-      },
-      "id": "approval-check"
-    },
-    {
-      "name": "Stop Not Allowed To Run",
-      "type": "n8n-nodes-base.noOp",
-      "typeVersion": 1,
-      "position": [
-        2640,
-        0
-      ],
-      "parameters": {},
-      "id": "stop-not-allowed-to-run"
-    },
-    {
       "name": "Nora AI",
       "type": "@n8n/n8n-nodes-langchain.agent",
       "typeVersion": 1.7,
@@ -327,7 +253,7 @@
       "onError": "continueErrorOutput",
       "parameters": {
         "promptType": "define",
-        "text": "={{ $('Validate Event').item.json.instruction }}",
+        "text": "={{ $('Validate Event').first().json.instruction }}",
         "options": {
           "systemMessage": "REPLACE_WITH_THE_APPROVED_NORA_CSR_SYSTEM_PROMPT_COPIED_FROM_THE_MASTER_WORKFLOW (do not describe sending messages to customers: this workflow only returns text to the Command Center)"
         }
@@ -361,7 +287,8 @@
         200
       ],
       "parameters": {
-        "jsCode": "const o = $input.item.json;\nconst text = String(o.output ?? o.text ?? '').trim();\nreturn { json: { output: text.slice(0, 20000) } };"
+        "jsCode": "const o = $input.item.json;\nconst text = String(o.output ?? o.text ?? '').trim();\nreturn { json: { output: text.slice(0, 20000) } };",
+        "mode": "runOnceForEachItem"
       },
       "id": "prepare-result"
     },
@@ -398,43 +325,6 @@
       "id": "has-output-"
     },
     {
-      "name": "Report Completed",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [
-        3360,
-        200
-      ],
-      "parameters": {
-        "method": "POST",
-        "url": "={{ $('Validate Event').item.json.report_url }}",
-        "authentication": "genericCredentialType",
-        "genericAuthType": "httpHeaderAuth",
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify(Object.assign({ agent: 'nora-ai-csr', external_id: $('Validate Event').item.json.external_id, status: 'completed' }, { output: $('Prepare Result').item.json.output, execution_id: String($execution.id), workflow_id: String($workflow.id) })) }}",
-        "options": {
-          "timeout": 20000,
-          "response": {
-            "response": {
-              "fullResponse": true,
-              "neverError": true
-            }
-          }
-        }
-      },
-      "credentials": {
-        "httpHeaderAuth": {
-          "id": "REPLACE_WITH_YOUR_CREDENTIAL_ID",
-          "name": "Awan Signature (N8N_WEBHOOK_SECRET)"
-        }
-      },
-      "retryOnFail": true,
-      "maxTries": 3,
-      "waitBetweenTries": 5000,
-      "id": "report-completed"
-    },
-    {
       "name": "Failure Reason",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -443,28 +333,35 @@
         480
       ],
       "parameters": {
-        "jsCode": "// Short, safe reason (never include credentials or customer data).\nconst j = $input.item.json || {};\nlet reason = 'Nora AI could not complete the task';\nif (j.error && j.error.message) reason = 'Nora AI error: ' + String(j.error.message);\nelse if ($('Validate Event').item.json.nora === false) reason = 'This workflow only runs nora-ai-csr (Customer Support); the task was routed to another employee';\nelse if (j.output === '') reason = 'Nora AI returned an empty result';\nreturn { json: { reason: reason.replace(/(bearer|token|secret|key)\\s*[:=]?\\s*\\S+/ig, '$1 [redacted]').slice(0, 400) } };"
+        "jsCode": "// Short, safe reason (never include credentials or customer data).\nconst j = $input.item.json || {};\nlet reason = 'Nora AI could not complete the task';\nif (j.outcome === 'rejected') reason = 'The Inbox rejected the result (HTTP ' + j.code + ' ' + j.reason + ')';\nelse if (j.error && j.error.message) reason = 'Nora AI error: ' + String(j.error.message);\nelse if ($('Validate Event').first().json.nora === false) reason = 'This workflow only runs nora-ai-csr (Customer Support); the task was routed to another employee';\nelse if (j.output === '') reason = 'Nora AI returned an empty result';\nreturn { json: { reason: reason.replace(/(bearer|token|secret|key)\\s*[:=]?\\s*\\S+/ig, '$1 [redacted]').slice(0, 400) } };",
+        "mode": "runOnceForEachItem"
       },
       "id": "failure-reason"
     },
     {
-      "name": "Report Failed",
+      "name": "Report Running",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        3360,
-        480
+        1680,
+        200
       ],
+      "onError": "continueRegularOutput",
       "parameters": {
         "method": "POST",
-        "url": "={{ $('Validate Event').item.json.report_url }}",
+        "url": "={{ $('Validate Event').first().json.report_url }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify(Object.assign({ agent: 'nora-ai-csr', external_id: $('Validate Event').item.json.external_id, status: 'failed' }, { error: $('Failure Reason').item.json.reason, execution_id: String($execution.id), workflow_id: String($workflow.id) })) }}",
+        "jsonBody": "={{ JSON.stringify(Object.assign({ agent: 'nora-ai-csr', external_id: $('Validate Event').first().json.external_id, status: 'running' }, {})) }}",
         "options": {
           "timeout": 20000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
           "response": {
             "response": {
               "fullResponse": true,
@@ -479,10 +376,555 @@
           "name": "Awan Signature (N8N_WEBHOOK_SECRET)"
         }
       },
-      "retryOnFail": true,
-      "maxTries": 3,
-      "waitBetweenTries": 5000,
+      "id": "report-running"
+    },
+    {
+      "name": "Classify Running",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        200
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Decides what one \"running\" callback result means. PHASE/MAX are the only differences between the three copies.\nconst PHASE = 'running', MAX = 3;\nconst r = $input.item.json || {};\nconst attempt = $runIndex + 1;\nconst code = Number(r.statusCode) || 0;            // 0 = no HTTP response (timeout, DNS, connection): result unknown\nlet body = r.body;\nif (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { body = {}; } }\nconst reason = String((body && body.reason) || '').replace(/[^a-z_]/gi, '').slice(0, 40);\nlet outcome;\nif (code >= 200 && code < 300) outcome = 'accepted';\nelse if (code === 0 || code === 408 || code === 425 || code === 429 || code >= 500) outcome = attempt < MAX ? 'retry' : 'uncertain';\nelse if (code === 409 && (reason === 'cancelled' || (reason === 'approval_pending' && PHASE === 'running'))) outcome = 'stop';\nelse if (code === 422 && PHASE === 'completed') outcome = 'rejected';   // the Inbox certainly did NOT store the result\nelse outcome = 'error';                                                  // permanent: never retried\nconst id = String($('Validate Event').first().json.external_id);\nconst what = code === 0 ? 'no response' : 'HTTP ' + code + (reason ? ' ' + reason : '');\nconst hint = code === 401 || code === 403 ? ' - check the Header Auth credential (N8N_WEBHOOK_SECRET)' : '';\nconst after = outcome === 'uncertain' ? ' after ' + attempt + ' attempts; the Inbox may or may not have recorded it, so the task is NOT marked failed' : '';\nconst note = PHASE === 'running' ? ' Nora did not run.' : (PHASE === 'completed' ? \" Nora's answer is kept in this execution (node Prepare Result).\" : '');\nreturn { json: { outcome, code, reason, attempt, wait_seconds: [5, 15, 30, 60][$runIndex] || 60,\n  message: 'Nora task ' + id + ': \"' + PHASE + '\" callback not accepted (' + what + ')' + hint + after + '.' + note } };"
+      },
+      "id": "classify-running"
+    },
+    {
+      "name": "Approval Check (Running Result)",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        2160,
+        200
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s0",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "accepted",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "accepted"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s1",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "retry",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "retry"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s2",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "stop",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "stop"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "approval-check-running-result-"
+    },
+    {
+      "name": "Wait Before Running Retry",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1920,
+        400
+      ],
+      "webhookId": "nora-wait-running",
+      "parameters": {
+        "amount": "={{ $json.wait_seconds }}",
+        "unit": "seconds"
+      },
+      "id": "wait-before-running-retry"
+    },
+    {
+      "name": "Alert Running Not Accepted",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        2400,
+        400
+      ],
+      "parameters": {
+        "errorMessage": "={{ $json.message }}"
+      },
+      "id": "alert-running-not-accepted"
+    },
+    {
+      "name": "Stopped (Approval Pending or Cancelled)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2400,
+        0
+      ],
+      "parameters": {},
+      "id": "stopped-approval-pending-or-cancelled-"
+    },
+    {
+      "name": "Report Completed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3600,
+        200
+      ],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Validate Event').first().json.report_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify(Object.assign({ agent: 'nora-ai-csr', external_id: $('Validate Event').first().json.external_id, status: 'completed' }, { output: $('Prepare Result').first().json.output, execution_id: String($execution.id), workflow_id: String($workflow.id) })) }}",
+        "options": {
+          "timeout": 20000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_YOUR_CREDENTIAL_ID",
+          "name": "Awan Signature (N8N_WEBHOOK_SECRET)"
+        }
+      },
+      "id": "report-completed"
+    },
+    {
+      "name": "Classify Completed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3840,
+        200
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Decides what one \"completed\" callback result means. PHASE/MAX are the only differences between the three copies.\nconst PHASE = 'completed', MAX = 5;\nconst r = $input.item.json || {};\nconst attempt = $runIndex + 1;\nconst code = Number(r.statusCode) || 0;            // 0 = no HTTP response (timeout, DNS, connection): result unknown\nlet body = r.body;\nif (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { body = {}; } }\nconst reason = String((body && body.reason) || '').replace(/[^a-z_]/gi, '').slice(0, 40);\nlet outcome;\nif (code >= 200 && code < 300) outcome = 'accepted';\nelse if (code === 0 || code === 408 || code === 425 || code === 429 || code >= 500) outcome = attempt < MAX ? 'retry' : 'uncertain';\nelse if (code === 409 && (reason === 'cancelled' || (reason === 'approval_pending' && PHASE === 'running'))) outcome = 'stop';\nelse if (code === 422 && PHASE === 'completed') outcome = 'rejected';   // the Inbox certainly did NOT store the result\nelse outcome = 'error';                                                  // permanent: never retried\nconst id = String($('Validate Event').first().json.external_id);\nconst what = code === 0 ? 'no response' : 'HTTP ' + code + (reason ? ' ' + reason : '');\nconst hint = code === 401 || code === 403 ? ' - check the Header Auth credential (N8N_WEBHOOK_SECRET)' : '';\nconst after = outcome === 'uncertain' ? ' after ' + attempt + ' attempts; the Inbox may or may not have recorded it, so the task is NOT marked failed' : '';\nconst note = PHASE === 'running' ? ' Nora did not run.' : (PHASE === 'completed' ? \" Nora's answer is kept in this execution (node Prepare Result).\" : '');\nreturn { json: { outcome, code, reason, attempt, wait_seconds: [5, 15, 30, 60][$runIndex] || 60,\n  message: 'Nora task ' + id + ': \"' + PHASE + '\" callback not accepted (' + what + ')' + hint + after + '.' + note } };"
+      },
+      "id": "classify-completed"
+    },
+    {
+      "name": "Route Completed",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        4080,
+        200
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s0",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "accepted",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "accepted"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s1",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "retry",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "retry"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s2",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "stop",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "stop"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s3",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "rejected",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "rejected"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "route-completed"
+    },
+    {
+      "name": "Wait Before Completed Retry",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        3840,
+        400
+      ],
+      "webhookId": "nora-wait-completed",
+      "parameters": {
+        "amount": "={{ $json.wait_seconds }}",
+        "unit": "seconds"
+      },
+      "id": "wait-before-completed-retry"
+    },
+    {
+      "name": "Alert Completed Not Accepted",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        4320,
+        400
+      ],
+      "parameters": {
+        "errorMessage": "={{ $json.message }}"
+      },
+      "id": "alert-completed-not-accepted"
+    },
+    {
+      "name": "Completed Accepted",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        4320,
+        200
+      ],
+      "parameters": {},
+      "id": "completed-accepted"
+    },
+    {
+      "name": "Stopped (Task Cancelled)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        4320,
+        400
+      ],
+      "parameters": {},
+      "id": "stopped-task-cancelled-"
+    },
+    {
+      "name": "Report Failed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3600,
+        800
+      ],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Validate Event').first().json.report_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify(Object.assign({ agent: 'nora-ai-csr', external_id: $('Validate Event').first().json.external_id, status: 'failed' }, { error: $('Failure Reason').first().json.reason, execution_id: String($execution.id), workflow_id: String($workflow.id) })) }}",
+        "options": {
+          "timeout": 20000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_YOUR_CREDENTIAL_ID",
+          "name": "Awan Signature (N8N_WEBHOOK_SECRET)"
+        }
+      },
       "id": "report-failed"
+    },
+    {
+      "name": "Classify Failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3840,
+        800
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Decides what one \"failed\" callback result means. PHASE/MAX are the only differences between the three copies.\nconst PHASE = 'failed', MAX = 5;\nconst r = $input.item.json || {};\nconst attempt = $runIndex + 1;\nconst code = Number(r.statusCode) || 0;            // 0 = no HTTP response (timeout, DNS, connection): result unknown\nlet body = r.body;\nif (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { body = {}; } }\nconst reason = String((body && body.reason) || '').replace(/[^a-z_]/gi, '').slice(0, 40);\nlet outcome;\nif (code >= 200 && code < 300) outcome = 'accepted';\nelse if (code === 0 || code === 408 || code === 425 || code === 429 || code >= 500) outcome = attempt < MAX ? 'retry' : 'uncertain';\nelse if (code === 409 && (reason === 'cancelled' || (reason === 'approval_pending' && PHASE === 'running'))) outcome = 'stop';\nelse if (code === 422 && PHASE === 'completed') outcome = 'rejected';   // the Inbox certainly did NOT store the result\nelse outcome = 'error';                                                  // permanent: never retried\nconst id = String($('Validate Event').first().json.external_id);\nconst what = code === 0 ? 'no response' : 'HTTP ' + code + (reason ? ' ' + reason : '');\nconst hint = code === 401 || code === 403 ? ' - check the Header Auth credential (N8N_WEBHOOK_SECRET)' : '';\nconst after = outcome === 'uncertain' ? ' after ' + attempt + ' attempts; the Inbox may or may not have recorded it, so the task is NOT marked failed' : '';\nconst note = PHASE === 'running' ? ' Nora did not run.' : (PHASE === 'completed' ? \" Nora's answer is kept in this execution (node Prepare Result).\" : '');\nreturn { json: { outcome, code, reason, attempt, wait_seconds: [5, 15, 30, 60][$runIndex] || 60,\n  message: 'Nora task ' + id + ': \"' + PHASE + '\" callback not accepted (' + what + ')' + hint + after + '.' + note } };"
+      },
+      "id": "classify-failed"
+    },
+    {
+      "name": "Route Failed",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        4080,
+        800
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s0",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "accepted",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "accepted"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s1",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "retry",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "retry"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s2",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "stop",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "stop"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "route-failed"
+    },
+    {
+      "name": "Wait Before Failed Retry",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        3840,
+        1000
+      ],
+      "webhookId": "nora-wait-failed",
+      "parameters": {
+        "amount": "={{ $json.wait_seconds }}",
+        "unit": "seconds"
+      },
+      "id": "wait-before-failed-retry"
+    },
+    {
+      "name": "Alert Failed Not Accepted",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        4320,
+        1000
+      ],
+      "parameters": {
+        "errorMessage": "={{ $json.message }}"
+      },
+      "id": "alert-failed-not-accepted"
+    },
+    {
+      "name": "Failure Recorded",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        4320,
+        800
+      ],
+      "parameters": {},
+      "id": "failure-recorded"
+    },
+    {
+      "name": "Stopped (Nothing To Record)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        4320,
+        1000
+      ],
+      "parameters": {},
+      "id": "stopped-nothing-to-record-"
     }
   ],
   "connections": {
@@ -584,36 +1026,7 @@
         ]
       ]
     },
-    "Report Running": {
-      "main": [
-        [
-          {
-            "node": "Validate Nora Agent and Department",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
     "Validate Nora Agent and Department": {
-      "main": [
-        [
-          {
-            "node": "Approval Check",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Failure Reason",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Approval Check": {
       "main": [
         [
           {
@@ -624,7 +1037,7 @@
         ],
         [
           {
-            "node": "Stop Not Allowed To Run",
+            "node": "Failure Reason",
             "type": "main",
             "index": 0
           }
@@ -699,13 +1112,215 @@
           }
         ]
       ]
+    },
+    "Report Running": {
+      "main": [
+        [
+          {
+            "node": "Classify Running",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Running": {
+      "main": [
+        [
+          {
+            "node": "Approval Check (Running Result)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approval Check (Running Result)": {
+      "main": [
+        [
+          {
+            "node": "Validate Nora Agent and Department",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait Before Running Retry",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stopped (Approval Pending or Cancelled)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Running Not Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Before Running Retry": {
+      "main": [
+        [
+          {
+            "node": "Report Running",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report Completed": {
+      "main": [
+        [
+          {
+            "node": "Classify Completed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Completed": {
+      "main": [
+        [
+          {
+            "node": "Route Completed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Completed": {
+      "main": [
+        [
+          {
+            "node": "Completed Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait Before Completed Retry",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stopped (Task Cancelled)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Failure Reason",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Completed Not Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Before Completed Retry": {
+      "main": [
+        [
+          {
+            "node": "Report Completed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report Failed": {
+      "main": [
+        [
+          {
+            "node": "Classify Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Failed": {
+      "main": [
+        [
+          {
+            "node": "Route Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Failed": {
+      "main": [
+        [
+          {
+            "node": "Failure Recorded",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait Before Failed Retry",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stopped (Nothing To Record)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Failed Not Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Before Failed Retry": {
+      "main": [
+        [
+          {
+            "node": "Report Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "active": false,
   "settings": {
     "executionOrder": "v1",
     "saveManualExecutions": true,
-    "executionTimeout": 300
+    "executionTimeout": 900
   },
   "pinData": {},
   "meta": {

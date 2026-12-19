@@ -97,6 +97,7 @@ $R->exec("INSERT INTO automation_rules (match_type,keyword,reply,rule_type,prior
 $R->exec("UPDATE csr_knowledge SET topic='billing' WHERE 1=0");
 $R->exec("INSERT INTO handover_events (conversation_id,reason_code,status,open_key,handover_at) VALUES (1,'other','open',1,NOW())");
 $R->exec("INSERT INTO whatsapp_channels (channel_name,phone_number_id,is_active,automation_mode) VALUES ('mig-ra','mig-ra-1',1,'rules_ai')");
+t($R->query("SELECT status FROM ai_agents WHERE slug='nora-ai-csr'")->fetchColumn() === 'active', '036 creates Nora AI as an active employee');
 $e036 = $sqlFile($R, '036_nora_ai_agent_down.sql');
 t($e036 === null && (int)$R->query("SELECT COUNT(*) FROM ai_agents WHERE slug='nora-ai-csr'")->fetchColumn() === 0 && (int)$R->query("SELECT COUNT(*) FROM ai_agents WHERE slug='whatsapp-ai'")->fetchColumn() === 1 && (int)$R->query("SELECT COUNT(*) FROM migrations WHERE name='036_nora_ai_agent.php'")->fetchColumn() === 0, '036 rolls back first: only the Nora AI row is removed, other employees stay');
 $e035 = $sqlFile($R, '035_rules_ai_mode_down.sql');
