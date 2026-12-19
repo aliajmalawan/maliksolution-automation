@@ -29,11 +29,11 @@ const tampered = path.join(os.tmpdir(), 'nora-tampered-' + process.pid + '.json'
 fs.writeFileSync(tampered, fs.readFileSync(sourceFile, 'utf8') + ' ');
 let refused = false; try { findSource(tampered); } catch (e) { refused = /pinned/.test(e.message); } finally { fs.unlinkSync(tampered); }
 t(refused, 'an export that differs by one byte is refused by the build');
-t(wf.nodes.length === 244, 'integrated workflow has 244 nodes (189 + 17 customer branch + 38 task branch)');
+t(wf.nodes.length === 249, 'integrated workflow has 249 nodes (189 + 22 customer branch + 38 task branch)');
 const edited = source.nodes.filter((n) => !same(n, node.get(n.name))).map((n) => n.name).sort();
-const CHANGED = ['AI Assistant', 'Clarify or Human Handover', 'Final Send Gate', 'Parse Agent Output', 'Sales & Lead Agent', 'Technical Support Agent', 'Wrap General Reply'];
-t(same(edited, CHANGED), 'only the seven documented original nodes changed: ' + edited.join(', '));
-const stripCode = (n) => ({ ...n, parameters: { ...n.parameters, jsCode: '', options: n.parameters.options && { ...n.parameters.options, systemMessage: '' }, messages: '' } });
+const CHANGED = ['AI Assistant', 'Clarify or Human Handover', 'EduPortal PDF Check', 'Final Send Gate', 'Owner Assistant', 'Parse Agent Output', 'Sales & Lead Agent', 'Technical Support Agent', 'Wrap General Reply', 'send_whatsapp_message'];
+t(same(edited, CHANGED), 'only the ten documented original nodes changed: ' + edited.join(', '));
+const stripCode = ({ disabled, notes, ...n }) => ({ ...n, parameters: { ...n.parameters, jsCode: '', options: n.parameters.options && { ...n.parameters.options, systemMessage: '' }, messages: '' } });
 t(edited.every((name) => same(stripCode(source.nodes.find((n) => n.name === name)), stripCode(node.get(name)))), 'in those only JavaScript or prompt text changed');
 t(source.nodes.filter((n) => n.name.startsWith('Hira')).every((n) => same(n, node.get(n.name))), 'all Hira nodes are identical');
 t(same(wf.settings, source.settings), 'workflow settings are unchanged');
@@ -44,7 +44,7 @@ for (const [from, types] of Object.entries(source.connections)) {
     if ((wf.connections[from]?.[type] || []).length !== outputs.length) changed.push(from + ' (outputs)');
   }
 }
-t(same(changed.sort(), ['EduPortal PDF Check#0', 'Log Send Skipped#0', 'Re-check Pause State#0', 'Route to Agent#0', 'Save Conversation State#0']), 'only five original connections changed: ' + changed.join(', '));
+t(same(changed.sort(), ['EduPortal PDF Check#0', 'Log Send Skipped#0', 'Re-check Pause State#0', 'Route to Agent#0', 'Save Conversation State#0', 'send_whatsapp_message#0', 'send_whatsapp_message (outputs)'].sort()), 'only the six documented original connections changed: ' + changed.join(', '));
 t(source.connections['Log Send Skipped'].main[0].every((c) => wf.connections['Log Send Skipped'].main[0].some((d) => same(c, d))), 'Log Send Skipped keeps its old target');
 t(source.connections['Save Conversation State'].main[0].every((c) => wf.connections['Save Conversation State'].main[0].some((d) => same(c, d))), 'Save Conversation State keeps all its old targets');
 t(node.get('Inbox Webhook').parameters.path === 'awan-inbox-csr-events', 'Inbox webhook path unchanged');
@@ -179,6 +179,7 @@ function run(world, start, input, opt = {}) {
         case 'n8n-nodes-base.respondToWebhook': log.http.push({ node: name, respond: p.options.responseCode }); break;
         case 'n8n-nodes-base.stopAndError': throw new Error(expr(p.errorMessage, scope));
         case 'n8n-nodes-base.dataTable': {
+          if ((opt.broken || []).includes(name)) { if (n.onError !== 'continueRegularOutput') throw new Error(name + ' failed'); outputs = [[{ json: { error: 'table unavailable' } }]]; break; }
           const table = p.dataTableId.cachedResultName;
           if (p.operation === 'get') {
             const match = (row) => (p.filters?.conditions || []).every((c) => {
@@ -215,7 +216,13 @@ function run(world, start, input, opt = {}) {
           } else outputs = [[{ json: agent ? { output: answer } : { text: answer } }]];
           break;
         }
-        case 'n8n-nodes-base.whatsApp': log.meta.push(name); log.metaItems.push(items[0]); outputs = [[{ json: { messages: [{ id: 'wamid.sim' }] } }]]; break;
+        case 'n8n-nodes-base.whatsApp': {
+          log.meta.push(name); log.metaItems.push(items[0]);
+          const res = opt.meta ? opt.meta(name) : null;
+          if (res instanceof Error) { if (n.onError !== 'continueRegularOutput') throw res; outputs = [[{ json: { error: res.message } }]]; }
+          else outputs = [[{ json: res || { messages: [{ id: 'wamid.sim' }] } }]];
+          break;
+        }
         case 'n8n-nodes-base.gmail': break;
         default: throw new Error('node type not simulated: ' + n.type);
       }
@@ -311,6 +318,33 @@ t(r.called('Nora · Escalate in Inbox').length === 0, 'reply refused as paused: 
 r = send(returning(), event('price?'), { route: 'sales', sales: answer({ escalate_to_human: true }) }, {}, ENABLE);
 t(r.called('Nora · Escalate in Inbox').length === 0, 'a sales escalation does not trigger the CSR handover');
 
+g('urgent and escalate_to_human share one handover decision');
+const okEsc = { statusCode: 200, body: { ok: true, escalated: true, handover: { assignment: 'queued' } } };
+for (const [label, flags] of [['escalate_to_human', { escalate_to_human: true }], ['urgent', { urgent: true }], ['both flags', { escalate_to_human: true, urgent: true }]]) {
+  w = returning(); r = send(w, event('school blocked'), { nora: answer(flags) }, {}, ENABLE);
+  t(!r.error && r.called('Nora · Escalate in Inbox').length === 1 && trail(w).length === 1 && trail(w)[0].status === 'escalation_recorded', label + ': exactly one handover call and one record ' + (r.error || ''));
+  r = send(returning(), event('school blocked'), { nora: answer(flags) });
+  t(r.called('Nora · Escalate in Inbox').length === 0, label + ': with the node disabled (as shipped) nothing is called');
+}
+t(node.get('Nora · Escalate in Inbox').disabled === true, 'the handover node is still disabled');
+w = returning(); const evDup = event('school blocked'); const urgentNora = { nora: answer({ urgent: true }) };
+r = send(w, evDup, urgentNora, {}, ENABLE); let r3 = send(w, evDup, urgentNora, {}, ENABLE);
+t(r.called('Nora · Escalate in Inbox').length === 1 && r3.called('Nora · Escalate in Inbox').length === 0 && trail(w).length === 1, 'the same event delivered twice creates one handover call');
+{
+  let pausedInInbox = false;
+  const stateful = (name, req) => {
+    if (name === 'Nora · Escalate in Inbox') { pausedInInbox = true; return okEsc; }
+    if (name === 'Nora · Inbox Pause Check') return { statusCode: 200, body: { ok: true, ai_may_reply: !pausedInInbox, ai_blocked_reason: pausedInInbox ? 'paused' : null } };
+    return http()(name, req);
+  };
+  w = returning();
+  const first = run(w, 'Inbox Webhook', event('school blocked'), { llm: llm({ nora: answer({ urgent: true }) }), http: stateful, ...ENABLE });
+  const next = run(w, 'Inbox Webhook', event('hello?'), { llm: llm(), http: stateful, ...ENABLE });
+  t(first.sent.length === 1 && next.sent.length === 0 && log_status(w).includes('skip_paused_before_send'), 'after a successful handover the next message gets no AI reply');
+  const x = returning(); send(x, event('school blocked'), urgentNora);
+  t(send(x, event('hello?')).sent.length === 1, 'NOTE (as shipped, node disabled): no pause happens, so the AI keeps answering');
+}
+
 g('No claim of human notification');
 const prompt = node.get('Nora · CSR Agent').parameters.messages.messageValues[0].message;
 t(!/team will follow up|handles these/i.test(prompt) && /Never say or imply that a person, team or Hira has been informed/.test(prompt), 'Nora prompt forbids claiming or promising human action (model compliance needs a live test)');
@@ -383,25 +417,63 @@ t(log_status(w).includes('refused_paused') && !(w.tables.csr_handovers || []).le
 g('EduPortal PDF (direct to Meta)');
 const price = () => event('what is the price of eduportal?');
 const PDF = 'Send EduPortal PDF';
+const pdfRows = (x) => (x.tables.csr_outbox || []).filter((row) => row.agent === 'pdf');
+const outcomes = (x) => pdfRows(x).map((row) => row.delivery_status).filter((v) => v !== 'pdf_claim');
+const sends = (x) => x.meta.filter((n) => n === PDF).length;
+const age = (x, minutes) => pdfRows(x).forEach((row) => { row.created_at = new Date(Date.now() - minutes * 6e4).toISOString(); });
 w = returning(); r = send(w, price());
 const item = r.metaItems[r.meta.indexOf(PDF)];
-t(!r.error && r.meta.filter((n) => n === PDF).length === 1 && item?.binary?.data?.mimeType === 'application/pdf' && item.binary.data.data.length > 1000 && item.json.to === PHONE, 'allowed: PDF sent once with its attachment and number ' + (r.error || ''));
-t(r.called('Nora · PDF Permission Check')[0]?.body.action === 'csr_context' && r.ran.indexOf('Nora · PDF Permission Check') < r.ran.indexOf(PDF), 'permission is checked before the PDF');
-t(send(w, price()).meta.includes(PDF) === false, 'still at most once per 24 h per customer');
-for (const [label, inbox] of [['paused by a human', no('paused')], ['master switch off', no('ai_switched_off')]]) {
+t(!r.error && sends(r) === 1 && item?.binary?.data?.mimeType === 'application/pdf' && item.binary.data.data.length > 1000 && item.json.to === PHONE, 'allowed: PDF sent once with its attachment and number ' + (r.error || ''));
+t(r.ran.indexOf('Nora · PDF Permission Check') > r.ran.indexOf('Nora · PDF Claim Owner?') && r.ran.indexOf(PDF) - r.ran.indexOf('Nora · PDF Permission Check') === 3, 'permission is checked immediately before the send (check, gate, blocked?, send)');
+t(same(outcomes(w), ['pdf_accepted']) && pdfRows(w).at(-1).reply.includes('wamid=wamid.sim'), 'success is recorded as pdf_accepted with the Meta message id');
+t(sends(send(w, price())) === 0, 'not sent again within 24 h of an accepted send');
+age(w, 25 * 60);
+t(sends(send(w, price())) === 1, 'sent again after 24 h');
+w = returning(); r = send(w, price(), {}, {}, { meta: () => new Error('Bad request - please check your parameters (#131047) Re-engagement message SECRET-TEXT') });
+t(!r.error && sends(r) === 1 && same(outcomes(w), ['pdf_failed']) && pdfRows(w).at(-1).reply.includes('meta=131047') && !pdfRows(w).at(-1).reply.includes('SECRET-TEXT') && r.sent.length === 1, 'Meta failure: recorded as pdf_failed with the numeric code only; text reply unaffected ' + (r.error || ''));
+t(sends(send(w, price())) === 1, 'a failed send is not counted: the next request tries again');
+for (const [label, inbox, status] of [['paused by a human', no('paused'), 'pdf_blocked'], ['master switch off', no('ai_switched_off'), 'pdf_blocked']]) {
   w = returning(); r = send(w, price(), {}, { inbox });
-  t(!r.error && !r.meta.includes(PDF) && r.sent.length === 0 && log_status(w).includes('pdf_blocked'), label + ': no PDF, logged');
-  t(send(w, price()).meta.includes(PDF), label + ': the blocked PDF does not use up the 24 h allowance');
+  t(!r.error && sends(r) === 0 && same(outcomes(w), [status]), label + ': no PDF, recorded separately as ' + status);
+  t(sends(send(w, price())) === 1, label + ': a blocked PDF does not count toward 24 h');
 }
 w = returning(); r = send(w, price(), {}, { inbox: may, pdfInbox: no('paused') });
-t(!r.meta.includes(PDF) && r.sent.length === 1, 'takeover seen at PDF time: no PDF (text reply judged by its own check)');
+t(sends(r) === 0 && r.sent.length === 1, 'takeover seen at PDF time: no PDF (text reply judged by its own check)');
 for (const [label, broken] of BROKEN) {
   w = returning(); r = send(w, price(), {}, { inbox: may, pdfInbox: broken });
-  t(!r.meta.includes(PDF) && r.sent.length === 1 && log_status(w).includes('pdf_unverified') && /PDF NOT sent/.test(r.error || '') && !(r.error || '').includes(PHONE), 'PDF check ' + label + ': no PDF, text reply still sent, visible error');
+  t(sends(r) === 0 && r.sent.length === 1 && same(outcomes(w), ['pdf_unverified']) && /PDF NOT sent/.test(r.error || '') && !(r.error || '').includes(PHONE), 'PDF check ' + label + ': no PDF, text reply still sent, visible error');
 }
 for (const [label, make] of [['fresh AI handover', () => withRow('ai_handover', 1)], ['n8n auto off', () => { const x = returning(); x.staticData.autoReplyOn = false; return x; }]]) {
-  t(!send(make(), price()).meta.includes(PDF), label + ': no PDF');
+  t(sends(send(make(), price())) === 0, label + ': no PDF');
 }
+
+g('PDF duplicates, concurrency and failures');
+for (const [label, hook] of [['during the permission check', 'http'], ['while Meta is being called', 'meta']]) {
+  w = returning(); let second = null;
+  const nested = () => { if (!second) { second = {}; second = send(w, price()); } };
+  const first = hook === 'http'
+    ? run(w, 'Inbox Webhook', price(), { llm: llm(), http: (name, req) => { if (name === 'Nora · PDF Permission Check') nested(); return http()(name, req); } })
+    : run(w, 'Inbox Webhook', price(), { llm: llm(), http: http(), meta: () => { nested(); return null; } });
+  t(!first.error && !second.error && sends(first) + sends(second) === 1 && same(outcomes(w), ['pdf_accepted']), 'a second request ' + label + ' sends no second PDF ' + (first.error || second.error || ''));
+}
+w = returning(); const same1 = price(); r = send(w, same1); let r4 = send(w, same1);
+t(sends(r) === 1 && sends(r4) === 0 && !r4.did('Nora · PDF Claim'), 'the same event delivered twice: one PDF (event dedup stops the second)');
+w = returning(); insert(w, 'csr_outbox', { phone: PHONE, agent: 'pdf', delivery_status: 'pdf_claim', reply: 'exec:crashed', created_at: new Date().toISOString() });
+t(sends(send(w, price())) === 0, 'an open claim of another execution blocks the send');
+age(w, 11);
+t(sends(send(w, price())) === 1, 'a claim abandoned for 10+ minutes no longer blocks');
+for (const broken of ['Nora · PDF Claim', 'Nora · PDF Claim Rows']) {
+  r = send(returning(), price(), {}, {}, { broken: [broken] });
+  t(!r.error && sends(r) === 0 && r.sent.length === 1, broken + ' fails: no PDF, text reply still sent ' + (r.error || ''));
+}
+w = returning(); r = send(w, price(), {}, { reply: { statusCode: 401, body: {} } });
+t(sends(r) === 1 && !!r.error && same(outcomes(w), ['pdf_accepted']), 'execution fails after the PDF: the accepted record is already written');
+t(sends(send(w, price())) === 0, 'so the failed execution does not lead to a second PDF');
+w = returning(); r = send(w, price(), {}, {}, { broken: ['Nora · Log PDF Delivery'] });
+t(sends(r) === 1 && outcomes(w).length === 0, 'LIMIT: if the outcome cannot be written, only the claim remains');
+t(sends(send(w, price())) === 0 && (age(w, 11), sends(send(w, price())) === 1), 'LIMIT: it blocks for 10 minutes, after which a duplicate is possible');
+w = returning(); send(w, price());
+t(!w.staticData.eduPdfSent, 'workflow static data is no longer used as a PDF sent marker');
 
 g('Every customer messaging path');
 const reach = new Set();
@@ -411,7 +483,21 @@ const toolSenders = wf.nodes.filter((n) => !n.disabled && /whatsAppTool$/.test(n
 const senders = wf.nodes.filter((n) => !n.disabled && reach.has(n.name) && (/\.whatsApp$/.test(n.type) || String(n.parameters.url || '').endsWith('/api/n8n/reply'))).map((n) => n.name).sort();
 t(same(senders, ['Notify Owner Follow-up Result', 'Send EduPortal PDF', 'Send Follow-up Ack', 'Send Follow-up via Inbox', 'Send Owner Reply via Inbox', 'Send Reply via Inbox API']), 'reachable send nodes are the audited set: ' + senders.join(', '));
 t(senders.filter((n) => n !== PDF).every((n) => String(node.get(n).parameters.url).endsWith('/api/n8n/reply')), 'all except the PDF go through /api/n8n/reply, which enforces pause and the master switch in PHP');
-t(same(toolSenders, ['send_whatsapp_message']), 'the one remaining direct-Meta sender is the owner-only assistant tool (not gated, documented)');
+t(toolSenders.length === 0, 'no enabled AI tool can send WhatsApp');
+
+g('Owner assistant cannot send WhatsApp');
+const toolsOf = (workflow) => Object.entries(workflow.connections).filter(([, v]) => (v.ai_tool?.[0] || []).some((c) => c.node === 'Owner Assistant')).map(([k]) => k).sort();
+t(node.get('send_whatsapp_message').disabled === true && !wf.connections['send_whatsapp_message'], 'send_whatsapp_message is disabled and disconnected');
+t(same(toolsOf(wf), toolsOf(source).filter((n) => n !== 'send_whatsapp_message')), 'every other owner tool is still connected (Drive, CRM, tables, inbox_action)');
+t(!toolsOf(wf).some((n) => /whatsApp/i.test(node.get(n).type)), 'no remaining owner tool is a WhatsApp node');
+t(toolsOf(wf).filter((n) => node.get(n).parameters.url).every((n) => String(node.get(n).parameters.url).endsWith('/api/n8n/action')), 'the only HTTP tool is inbox_action, whose PHP action list has no send action');
+const ownerPrompt = node.get('Owner Assistant').parameters.options.systemMessage;
+t(!/send_whatsapp_message|send tool|send it right away|send it via|message send kro|Send WhatsApp messages to customers/i.test(ownerPrompt), 'owner prompt no longer instructs direct WhatsApp sending');
+t(/WHATSAPP SENDING IS NOT AVAILABLE/.test(ownerPrompt) && /Unified Inbox/.test(ownerPrompt), 'owner prompt says to use the Unified Inbox and never to claim a send');
+t(['eduportal_crm', 'drive_read_file', 'drive_search', 'CAMPUS STATUS', 'inbox_action'].every((k) => ownerPrompt.includes(k)), 'Drive, CRM and inbox instructions are kept');
+const OWNER = /=== '(\d+)'/.exec(node.get('Is Owner Message?').parameters.conditions.conditions[0].leftValue)[1];
+r = run(returning(), 'Inbox Webhook', event('send a message to a customer', { phone: OWNER }), { llm: (n) => n === 'Owner Assistant' ? 'Here is your draft.' : null, http: http() });
+t(!r.error && r.did('Owner Assistant') && r.meta.length === 0 && r.sent.length === 1 && r.sent[0].body.phone === OWNER, 'owner request: answered through the Inbox reply API only, nothing goes straight to Meta ' + (r.error || ''));
 
 g('Duplicates');
 w = returning(); const ev = event('same event');

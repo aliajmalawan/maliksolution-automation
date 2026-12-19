@@ -2,8 +2,8 @@
 
 | Command | Result |
 |---|---|
-| `node tests/nora_master_integration.js` (simulation) | **218 passed, 0 failed** |
-| `php tests/nora_inbox_contract.php` (real PHP endpoints, temporary DB, mock Graph) | **14 passed, 0 failed** |
+| `node tests/nora_master_integration.js` (simulation) | **252 passed, 0 failed** |
+| `php tests/nora_inbox_contract.php` (real PHP endpoints, temporary DB, mock Graph) | **15 passed, 0 failed** |
 | `node tests/nora_workflow.js` | 32 passed |
 | `php tests/acceptance.php` | 52 of 52 (743 checks) |
 | ai_employee_status, ai_task_commands, csr_agent, rules_assistant, handover, agent_health | 41, 185, 64, 67, 41, 35 passed |
@@ -28,3 +28,8 @@ Blocked with a visible error: timeout, network failure, HTTP 401 / 404 / 500, in
 
 ## Not proven here
 Binary attachment passing through `Nora · PDF Permission Gate`, `isExecuted` in the failure check, and error-workflow delivery must be confirmed inside n8n.
+
+## Latest round: owner tool, urgent handover, PDF logging
+Simulation 252, standalone task 32, `ai_live_state.js` and `command_center_voice.js`, and the PHP suites nora_inbox_contract (15), handover, csr_agent, message_lifecycle, failure_handling, security_review, ai_task_commands, n8n_settings were run. Acceptance and the remaining PHP suites were not rerun; no PHP application file changed.
+
+Parallel PDF requests were simulated by starting a second execution in the middle of the first. Real n8n concurrency (data table commit visibility, id order), binary pass-through, disabled-tool behaviour and error formats are **not verified**.

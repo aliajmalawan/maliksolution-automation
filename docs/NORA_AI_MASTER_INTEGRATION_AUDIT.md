@@ -30,3 +30,6 @@ Check `event_id` → insert → read back → earliest row wins; a second marker
 
 ## 5. Auto-reply outage
 Root cause **not confirmed** (no production or n8n access). Finding 1 explains single silent chats, not a total stop. Next step: send a test text from a non-owner number and check n8n Executions, plus the read-only SQL already provided to the owner.
+
+## 6. Owner assistant and PDF (fixed in the integrated file)
+The live Master's `send_whatsapp_message` tool sends to any number past every Inbox check; its PDF branch marks the file as sent before Meta answers and can send it twice for parallel messages. Both are changed only in the integrated file. The backup copies of the two sub-workflows (`eduportal_crm`, `drive_read_file`, 18 Dec) contain no WhatsApp call; the live versions were not inspected.

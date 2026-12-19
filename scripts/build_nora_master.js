@@ -137,7 +137,7 @@ function build(source, taskWorkflow = JSON.parse(fs.readFileSync(TASK_FILE, 'utf
   // ------------------------------------------------------------ 2. real Inbox handover (shipped DISABLED), after the reply was delivered
   add({
     parameters: { conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose', version: 2 }, combinator: 'and', conditions: [{ id: 'nora-handover-needed',
-      leftValue: "={{ $('Prepare Outbound Reply').item.json.agent === 'csr_support' && $('Prepare Outbound Reply').item.json.escalate_to_human === true && $('Prepare Outbound Reply').item.json.is_test !== true && (!$('Log Send Skipped').isExecuted || ['failed_whatsapp_send', 'refused_window_closed'].includes($('Validate Inbox Response').isExecuted ? $('Validate Inbox Response').item.json.send_decision : $('Final Send Gate').item.json.send_decision)) }}",
+      leftValue: "={{ $('Prepare Outbound Reply').item.json.agent === 'csr_support' && ($('Prepare Outbound Reply').item.json.escalate_to_human === true || $('Prepare Outbound Reply').item.json.urgent === true) && $('Prepare Outbound Reply').item.json.is_test !== true && (!$('Log Send Skipped').isExecuted || ['failed_whatsapp_send', 'refused_window_closed'].includes($('Validate Inbox Response').isExecuted ? $('Validate Inbox Response').item.json.send_decision : $('Final Send Gate').item.json.send_decision)) }}",
       rightValue: '', operator: { type: 'boolean', operation: 'true', singleValue: true } }] }, looseTypeValidation: true, options: {} },
     id: 'nora-handover-if', name: 'Nora · Needs Inbox Handover?', type: 'n8n-nodes-base.if', typeVersion: 2.2, position: [8416, 4000],
   });
@@ -268,44 +268,120 @@ function build(source, taskWorkflow = JSON.parse(fs.readFileSync(TASK_FILE, 'utf
   link('Nora · Log Escalation Outcome', 'Nora · Escalation Failed?');
   link('Nora · Escalation Failed?', 'Nora · Escalation Error');
 
-  // ------------------------------------------------------------ 6. the EduPortal PDF goes straight to Meta: same permission, checked right before it
+  // ------------------------------------------------------------ 6. EduPortal PDF: claim, permission, send, record the real outcome
+  // Workflow static data is only saved when an execution ends and is not shared by parallel executions, so it cannot
+  // prevent duplicates or prove delivery. Claims and outcomes are rows in the existing csr_outbox table (agent = 'pdf').
+  patch(need('EduPortal PDF Check'),
+    "const sd = $getWorkflowStaticData('global');\nsd.eduPdfSent = sd.eduPdfSent || {};\nconst last = sd.eduPdfSent[msg.from] || 0;\nif (Date.now() - last < 24 * 60 * 60 * 1000) return [];\nsd.eduPdfSent[msg.from] = Date.now();\n",
+    '');
   const pdfOut = wf.connections['EduPortal PDF Check'].main[0];
   if (pdfOut.length !== 1 || pdfOut[0].node !== 'Send EduPortal PDF') throw new Error('Unexpected PDF path: ' + JSON.stringify(pdfOut));
-  pdfOut[0].node = 'Nora · PDF Permission Check';
-  inboxAction('Nora · PDF Permission Check', 'nora-pdf-permission-check', [3600, 1150], permissionBody("$('Check Auto Mode').first().json.conversation_id"), retry);
+  pdfOut[0].node = 'Nora · PDF Claim';
+
+  const outbox = need('Record Reply in Outbox');
+  const pdfRecord = (id, name, position, status, info) => add({
+    parameters: { ...clone(outbox.parameters), columns: { ...clone(outbox.parameters.columns), value: {
+      conversation_id: "={{ $('Check Auto Mode').first().json.conversation_id }}", phone: "={{ $('Check Auto Mode').first().json.phone }}", channel_id: "={{ $('Check Auto Mode').first().json.channel_id }}",
+      agent: 'pdf', reply: info, delivery_status: status, created_at: "={{ $now.setZone('Asia/Karachi').toISO() }}" } } },
+    id, name, type: outbox.type, typeVersion: outbox.typeVersion, position, retryOnFail: true, maxTries: 3, waitBetweenTries: 2000, onError: 'continueRegularOutput',
+  });
+  pdfRecord('nora-pdf-claim', 'Nora · PDF Claim', [3600, 1150], 'pdf_claim', "={{ 'exec:' + $execution.id }}");
+  add({
+    parameters: { operation: 'get', dataTableId: clone(outbox.parameters.dataTableId), matchType: 'allConditions', returnAll: true,
+      filters: { conditions: [{ keyName: 'phone', keyValue: "={{ $('Check Auto Mode').first().json.phone }}" }, { keyName: 'agent', keyValue: 'pdf' }] } },
+    id: 'nora-pdf-claim-rows', name: 'Nora · PDF Claim Rows', type: 'n8n-nodes-base.dataTable', typeVersion: 1.1, position: [3640, 1150],
+    alwaysOutputData: true, executeOnce: true, retryOnFail: true, maxTries: 3, waitBetweenTries: 2000, onError: 'continueRegularOutput',
+  });
+  add({
+    parameters: { jsCode: [
+      "// Continue only if THIS execution holds the earliest open claim and no PDF was accepted by Meta in the last 24 h.",
+      "// Any doubt (claim not stored, rows unreadable) => nothing is sent.",
+      "const me = String($execution.id);",
+      "const phone = String($('Check Auto Mode').first().json.phone);",
+      "const rows = $input.all().map(i => i.json).filter(r => r && String(r.phone) === phone && r.agent === 'pdf');",
+      "const age = r => Date.now() - Date.parse(r.created_at || r.createdAt || '');",
+      "const exec = r => (String(r.reply).match(/exec:(\\S+)/) || [])[1];",
+      "const accepted = rows.some(r => r.delivery_status === 'pdf_accepted' && age(r) < 24 * 3600 * 1000);",
+      "const finished = new Set(rows.filter(r => r.delivery_status !== 'pdf_claim').map(exec));",
+      "// an unfinished claim expires after 10 min (the execution timeout is 5 min), so a crashed run cannot block forever",
+      "const open = rows.filter(r => r.delivery_status === 'pdf_claim' && !(age(r) >= 10 * 60 * 1000) && !finished.has(exec(r))).sort((a, b) => Number(a.id) - Number(b.id));",
+      "if (accepted || !open.length || exec(open[0]) !== me) return [];",
+      "return [{ json: { claimed: true } }];",
+    ].join('\n') },
+    id: 'nora-pdf-claim-owner', name: 'Nora · PDF Claim Owner?', type: 'n8n-nodes-base.code', typeVersion: 2, position: [3680, 1150],
+  });
+  inboxAction('Nora · PDF Permission Check', 'nora-pdf-permission-check', [3720, 1150], permissionBody("$('Check Auto Mode').first().json.conversation_id"), retry);
   add({
     parameters: { jsCode: [
       "// FAIL CLOSED. Passes the PDF item (with its binary) on only when the Inbox explicitly allows the AI right now.",
       "const probe = $input.first().json || {};",
-      "const ev = $('Check Auto Mode').first().json;",
       "const code = Number(probe.statusCode || 0);",
       "const inbox = (probe.body && typeof probe.body === 'object') ? probe.body : {};",
       "const verified = code === 200 && inbox.ok === true && typeof inbox.ai_may_reply === 'boolean';",
-      "const sd = $getWorkflowStaticData('global');",
-      "if (verified && inbox.ai_may_reply === true && sd.autoReplyOn !== false) return $('EduPortal PDF Check').all();",
-      "if (sd.eduPdfSent) delete sd.eduPdfSent[ev.phone]; // not sent: do not count it against the once-per-24h limit",
+      "if (verified && inbox.ai_may_reply === true && $getWorkflowStaticData('global').autoReplyOn !== false) return $('EduPortal PDF Check').all();",
       "const verdict = verified ? 'blocked' : 'unverified';",
       "const permission_check = verified ? 'ok' : (code ? 'HTTP ' + code : 'no response or invalid response');",
-      "return [{ json: { verdict, permission_check, conversation_id: String(ev.conversation_id), phone: String(ev.phone), message: 'EduPortal PDF NOT sent: ' + (verified ? 'the Inbox does not allow the AI here' : 'Inbox permission check failed (' + permission_check + ')') } }];",
+      "return [{ json: { verdict, permission_check } }];",
     ].join('\n') },
-    id: 'nora-pdf-permission-gate', name: 'Nora · PDF Permission Gate', type: 'n8n-nodes-base.code', typeVersion: 2, position: [3660, 1150],
+    id: 'nora-pdf-permission-gate', name: 'Nora · PDF Permission Gate', type: 'n8n-nodes-base.code', typeVersion: 2, position: [3760, 1150],
   });
   const flag = (id, name, expression, position) => add({
     parameters: { conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose', version: 2 }, combinator: 'and', conditions: [{ id: id + '-c',
       leftValue: expression, rightValue: '', operator: { type: 'boolean', operation: 'true', singleValue: true } }] }, looseTypeValidation: true, options: {} },
     id, name, type: 'n8n-nodes-base.if', typeVersion: 2.2, position,
   });
-  flag('nora-pdf-blocked-if', 'Nora · PDF Blocked?', '={{ !!$json.verdict }}', [3720, 1150]);
-  const pdfRow = { conversation_id: '={{ $json.conversation_id }}', phone: '={{ $json.phone }}', direction: 'system', agent: 'nora', intent: '', language: '', message: '={{ $json.message }}', reply: '',
-    status: "={{ 'pdf_' + $json.verdict }}", created_at: "={{ $now.setZone('Asia/Karachi').toISO() }}" };
+  flag('nora-pdf-blocked-if', 'Nora · PDF Blocked?', '={{ !!$json.verdict }}', [3800, 1150]);
+  pdfRecord('nora-pdf-blocked-log', 'Nora · Log PDF Blocked', [3860, 1060], "={{ 'pdf_' + $json.verdict }}", "={{ 'exec:' + $execution.id + ' permission=' + $json.permission_check }}");
   add({
-    parameters: { ...clone(logLike.parameters), columns: { ...clone(logLike.parameters.columns), value: pdfRow } },
-    id: 'nora-pdf-blocked-log', name: 'Nora · Log PDF Blocked', type: logLike.type, typeVersion: logLike.typeVersion, position: [3780, 1060], retryOnFail: true, maxTries: 3, waitBetweenTries: 2000, onError: 'continueRegularOutput',
+    parameters: { jsCode: [
+      "// 'accepted' = Meta returned a message id. It is NOT proof of delivery to the phone. Only numeric error codes are kept.",
+      "const res = $input.first().json || {};",
+      "const id = res.messages && res.messages[0] && res.messages[0].id;",
+      "const err = res.error;",
+      "if (!err && id) return [{ json: { status: 'pdf_accepted', info: 'exec:' + $execution.id + ' wamid=' + String(id) } }];",
+      "const raw = typeof err === 'string' ? err : JSON.stringify(err || {});",
+      "const meta = (raw.match(/\\(#(\\d{1,6})\\)/) || raw.match(/\\b(1[03]\\d{4})\\b/) || [])[1];",
+      "const http = err && typeof err === 'object' ? Number(err.httpCode || err.statusCode) || 0 : 0;",
+      "return [{ json: { status: 'pdf_failed', info: 'exec:' + $execution.id + ' meta=' + (meta || 'unknown') + (http ? ' http=' + http : '') } }];",
+    ].join('\n') },
+    id: 'nora-pdf-delivery-result', name: 'Nora · PDF Delivery Result', type: 'n8n-nodes-base.code', typeVersion: 2, position: [4000, 1150],
   });
+  pdfRecord('nora-pdf-delivery-log', 'Nora · Log PDF Delivery', [4224, 1150], '={{ $json.status }}', '={{ $json.info }}');
+  link('Nora · PDF Claim', 'Nora · PDF Claim Rows');
+  link('Nora · PDF Claim Rows', 'Nora · PDF Claim Owner?');
+  link('Nora · PDF Claim Owner?', 'Nora · PDF Permission Check');
   link('Nora · PDF Permission Check', 'Nora · PDF Permission Gate');
   link('Nora · PDF Permission Gate', 'Nora · PDF Blocked?');
   link('Nora · PDF Blocked?', 'Nora · Log PDF Blocked', 0);
   link('Nora · PDF Blocked?', 'Send EduPortal PDF', 1);
+  link('Send EduPortal PDF', 'Nora · PDF Delivery Result');
+  link('Nora · PDF Delivery Result', 'Nora · Log PDF Delivery');
+
+  // ------------------------------------------------------------ 7. owner assistant: no direct WhatsApp send tool
+  const sendTool = need('send_whatsapp_message');
+  sendTool.disabled = true;
+  sendTool.notes = 'DISABLED and disconnected: it sent straight to Meta, past the Inbox checks. Owner messaging goes through the Unified Inbox / PHP reply pipeline.';
+  delete wf.connections['send_whatsapp_message'];
+  const owner = need('Owner Assistant').parameters.options;
+  const cut = (from, to, replacement, keepTo = true) => {
+    const t = owner.systemMessage, i = t.indexOf(from), j = t.indexOf(to, i);
+    if (i < 0 || j < 0 || t.indexOf(from, i + 1) >= 0) throw new Error('Cannot edit Owner Assistant prompt near: ' + from.slice(0, 50));
+    owner.systemMessage = t.slice(0, i) + replacement + t.slice(keepTo ? j : j + to.length);
+  };
+  cut('You have TWO jobs:', "\n\nABOUT THE OWNER'S BUSINESSES", "Your job: act as the owner's full personal assistant and answer ANY question the owner asks completely and helpfully (business, EduPortal, Awan Solutions, ideas, drafting messages, general knowledge, advice, tech help, etc.).");
+  cut('Only use the send tool when', 'If the owner asks for anything other than sending a message, answer it fully yourself as their assistant.', 'Answer every request fully yourself as their assistant.', false);
+  cut('EMAIL TO WHATSAPP:', 'GOOGLE DRIVE TOOLS:', '');
+  cut('TAGGED MESSAGES & AGENTS:', '=== AWAN AI TEAMS', 'TAGGED MESSAGES: if the owner replies to an earlier message and asks about it, call get_tagged_message to get its text. If nothing is returned, ask the owner to paste the text.\n\n');
+  rewrite(owner, 'systemMessage', [
+    ['AND every message you send to a customer must be written', 'and every draft message you write must be written'],
+    ['into natural, simple English before sending.', 'into natural, simple English.'],
+    ['find_customer_by_name, send_whatsapp_message, find_agent', 'find_customer_by_name, find_agent'],
+    ['sends messages to customers when the owner says so.', 'drafts customer messages for the owner to send from the Unified Inbox.'],
+    ["send it via send_whatsapp_message to that team's human member(s) (SQA Team -> Ayesha), then log it with task_add (status Pending, result 'Sent to <name>').", "write it as a draft for the owner to send (SQA Team -> Ayesha), then log it with task_add (status Pending, result 'Draft prepared for <name>, not sent')."],
+    ['When Aqib sends a message to a customer/agent or deletes/forwards an email', 'When Aqib deletes or forwards an email'],
+    ['Never send messages to customers or agents unless the owner clearly asked. ', ''],
+  ], 'Owner Assistant');
+  owner.systemMessage += '\n\nWHATSAPP SENDING IS NOT AVAILABLE (this overrides anything above): you cannot send or forward a WhatsApp message to anyone. Never say a message was sent, forwarded or delivered. When asked to message someone, write the exact draft and say it must be sent from the Unified Inbox (or with the command: follow up <number>).';
 
   // A failed permission check becomes a visible execution error, raised only after the text path has finished.
   flag('nora-permission-failed-if', 'Nora · Permission Check Failed?',

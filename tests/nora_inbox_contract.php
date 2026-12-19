@@ -148,6 +148,7 @@ $e = $api('action', ['action' => 'escalate', 'params' => ['conversation_id' => $
 t($e['code'] === 200 && $e['json']['ok'] === true && $e['json']['escalated'] === true && !empty($e['json']['handover']['assignment']) && $state() === '1:ai_escalated', 'escalate: ok, escalated, handover.assignment, AI paused');
 $e = $api('action', ['action' => 'escalate', 'params' => ['conversation_id' => $cv]]);
 t($e['code'] === 200 && $e['json']['already_with_human'] === true, 'second escalate: already_with_human');
+t((int)$one('SELECT COUNT(*) FROM handover_events WHERE conversation_id=?', [$cv]) === 1, 'two escalate calls leave exactly one handover record');
 t($ctx($cv)['json']['ai_may_reply'] === false && $reply('evt-contract-0004:reply')['code'] === 409, 'after escalation the AI is blocked');
 t($ctx(99999999)['code'] === 404 && $api('action', ['action' => 'escalate', 'params' => ['conversation_id' => 99999999]])['code'] === 404, 'unknown conversation: 404');
 
