@@ -3,6 +3,11 @@
 Hira (`hira-csr-agent`) = the **human** CSR. Nora AI (`nora-ai-csr`) = the **AI** Customer Support employee. Separate records, separate workflows.
 Nothing here touches the Master workflow, the WhatsApp triggers, channel 44, `whatsapp-ai` or Hira.
 
+> **Newer design:** Nora as customer-facing CSR plus this task workflow inside one Master file is described in
+> `NORA_AI_MASTER_INTEGRATION_PLAN.md` (built locally, not activated). There the task branch uses a Data Table for
+> de-duplication and fewer retries, and it replaces importing the standalone file below. The AI Tasks URL can also be set
+> in the Inbox (Integrations → n8n → Edit settings) instead of `.env`.
+
 ## 1. Application record (migration 036)
 `database/migrations/036_nora_ai_agent.php` inserts ONE `ai_agents` row (INSERT IGNORE on the unique slug; only when the *Customer Support* department exists):
 slug `nora-ai-csr` · name `Nora AI` · role `AI Customer Support Agent` · department `Customer Support` · platform `n8n` · source `NULL` · status `active` · model `NULL` (set it in AI Employees → Nora AI if you want it shown) · sort 101.

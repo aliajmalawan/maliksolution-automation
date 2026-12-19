@@ -12,3 +12,6 @@
 /storage/queue/*
 !/storage/queue/.gitkeep
 /storage/ai-commands/*
+
+# n8n builds made from a real export (phone numbers, internal prompts) — never commit
+docs/n8n/*_integrated.json
