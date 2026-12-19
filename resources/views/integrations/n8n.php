@@ -28,7 +28,7 @@ $modeLabel = ['ai' => ['AI (n8n)', 'ok'], 'rules' => ['Rules (built-in)', 'warn'
       </div>
     </div>
     <div class="ep-hero-actions">
-      <?php if ($settingRows): ?><a class="btn btn-hero" href="#n8n-settings"><i class="fa-solid fa-pen-to-square"></i> Edit settings</a><?php endif; ?>
+      <?php if ($settingRows): ?><button type="button" class="btn btn-hero" data-bs-toggle="modal" data-bs-target="#n8nSettingsModal"><i class="fa-solid fa-pen-to-square"></i> Edit settings</button><?php endif; ?>
       <?php if ($hook['host'] !== ''): ?><a class="btn btn-hero" href="https://<?= e($hook['host']) ?>" target="_blank" rel="noopener noreferrer"><i class="fa-solid fa-arrow-up-right-from-square"></i> Open n8n</a><?php endif; ?>
       <?php if (can('automation.manage')): ?><a class="btn btn-hero" href="<?= url('/automation') ?>"><i class="fa-solid fa-robot"></i> Automation settings</a><?php endif; ?>
       <?php if (can('logs.view')): ?><a class="btn btn-hero" href="<?= url('/logs/api?endpoint=api/n8n') ?>"><i class="fa-solid fa-list"></i> Logs</a><?php endif; ?>
@@ -41,8 +41,6 @@ $modeLabel = ['ai' => ['AI (n8n)', 'ok'], 'rules' => ['Rules (built-in)', 'warn'
     <div class="ep-kpi"><span class="ic <?= $counts['failed'] ? 'red' : 'green' ?>"><i class="fa-solid fa-<?= $counts['failed'] ? 'circle-exclamation' : 'shield-halved' ?>"></i></span><div><b><?= (int)$counts['failed'] ?></b><span>Failed events</span></div></div>
     <div class="ep-kpi"><span class="ic <?= $configured ? 'green' : 'red' ?>"><i class="fa-solid fa-plug<?= $configured ? '-circle-check' : '-circle-xmark' ?>"></i></span><div><b class="sm"><?= $configured ? 'Configured' : 'Incomplete' ?></b><span>Server configuration</span></div></div>
   </div>
-
-  <?php if ($settingRows) view('integrations/_n8n_settings', ['rows' => $settingRows, 'queuedTasks' => $queuedTasks]); ?>
 
   <div class="row g-3 ep-grid">
     <div class="col-12 col-xl-8 order-2 order-xl-1">
@@ -98,9 +96,10 @@ $modeLabel = ['ai' => ['AI (n8n)', 'ok'], 'rules' => ['Rules (built-in)', 'warn'
           <?php endforeach; endif; ?>
         </div>
       </div>
-      <p class="ep-hint mt-3 mb-0"><i class="fa-solid fa-circle-info"></i> The webhook URL and Header Auth secret can be saved here by a Super Admin; otherwise <code>.env</code> is used. The secret is stored encrypted and is never in the page source.</p>
+      <p class="ep-hint mt-3 mb-0"><i class="fa-solid fa-circle-info"></i> A Super Admin can change the n8n settings with the Edit settings button; otherwise <code>.env</code> is used. The secret is stored encrypted and is never in the page source.</p>
      </div>
     </div>
   </div>
 </div>
+<?php if ($settingRows) view('integrations/_n8n_settings', ['rows' => $settingRows, 'queuedTasks' => $queuedTasks]); ?>
 <?php view('layout/footer'); ?>

@@ -121,9 +121,9 @@ t(N8nService::url() === $envUrl && N8nService::secret() === $envSecret && N8nSer
 t(N8nService::aiTasksUrl() === $envAi && N8nService::apiUrl() === '' && N8nService::apiKey() === '', 'AI-task and API settings come from the environment');
 t($in($envSecret) === 200, 'n8n can call the Inbox with the .env secret');
 $html = $page('root')['body'];
-t(str_contains($html, 'id="n8n-settings"') && str_contains($html, 'Edit settings') && !str_contains($html, $envSecret), 'a Super Admin sees the editor, without the secret in it');
+t(str_contains($html, 'id="n8nSettingsModal"') && str_contains($html, 'Edit settings') && !str_contains($html, $envSecret), 'a Super Admin sees the editor, without the secret in it');
 foreach (['N8N_WEBHOOK_URL', 'N8N_WEBHOOK_SECRET', 'N8N_AI_TASKS_WEBHOOK_URL', 'N8N_API_URL', 'N8N_API_KEY'] as $name) t(str_contains($html, ">$name</code>"), "there is a row for $name");
-t(!str_contains($page('adm')['body'], 'id="n8n-settings"'), 'an Admin does not see it');
+t(!str_contains($page('adm')['body'], 'id="n8nSettingsModal"'), 'an Admin does not see it');
 
 g('Who may save');
 $set('adm', 'webhook_url', 'https://other.example/webhook/x');
