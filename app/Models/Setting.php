@@ -15,6 +15,7 @@ class Setting
     public const DEFAULTS = [
         // n8n connection saved from Integrations → n8n (Super Admin). Empty = use .env. The secret is stored ONLY encrypted.
         'n8n_base_url' => '', 'n8n_webhook_path' => '', 'n8n_secret_enc' => '',
+        'n8n_ai_tasks_url' => '', 'n8n_api_url' => '', 'n8n_api_key_enc' => '',
         'company_name' => 'Malik Solution',
         'company_logo' => '',          // file name in storage/branding (managed by BrandingService)
         'timezone' => 'Asia/Karachi',

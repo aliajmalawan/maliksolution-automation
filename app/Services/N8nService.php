@@ -43,6 +43,33 @@ class N8nService
         try { return (string)EncryptionService::decrypt($enc); } catch (\Throwable) { return ''; }
     }
 
+    /** Command Center webhook: saved value first, else .env. */
+    public static function aiTasksUrl(): string { return self::stored('n8n_ai_tasks_url') ?: trim((string)env('N8N_AI_TASKS_WEBHOOK_URL', '')); }
+
+    /** n8n management API (optional): saved values first, else .env. An unreadable saved key gives ''. */
+    public static function apiUrl(): string { return self::stored('n8n_api_url') ?: trim((string)env('N8N_API_URL', '')); }
+
+    public static function apiKey(): string
+    {
+        $enc = self::stored('n8n_api_key_enc');
+        if ($enc === '') return trim((string)env('N8N_API_KEY', ''));
+        try { return (string)EncryptionService::decrypt($enc); } catch (\Throwable) { return ''; }
+    }
+
+    /** One row per n8n setting for the settings card. Secret values are never included. */
+    public static function settingRows(): array
+    {
+        $row = fn(string $env, string $saved, string $current, bool $secret, string $help) => ['env' => $env, 'secret' => $secret, 'help' => $help,
+            'set' => $current !== '', 'value' => $secret ? '' : $current, 'source' => self::stored($saved) !== '' ? 'saved' : ($current !== '' ? 'env' : 'none')];
+        return [
+            'webhook_url' => $row('N8N_WEBHOOK_URL', 'n8n_base_url', self::rawUrl(), false, 'Customer messages are sent here (Production URL of the Master workflow webhook).'),
+            'secret'      => $row('N8N_WEBHOOK_SECRET', 'n8n_secret_enc', self::secret(), true, 'Header Auth value (header X-Awan-Signature). n8n must have exactly the same value.'),
+            'ai_tasks_url'=> $row('N8N_AI_TASKS_WEBHOOK_URL', 'n8n_ai_tasks_url', self::aiTasksUrl(), false, 'Command Center tasks are sent here. Must be a different workflow from the message webhook.'),
+            'api_url'     => $row('N8N_API_URL', 'n8n_api_url', self::apiUrl(), false, 'Optional. Your n8n base address for the management API.'),
+            'api_key'     => $row('N8N_API_KEY', 'n8n_api_key_enc', self::apiKey(), true, 'Optional. n8n → Settings → n8n API.'),
+        ];
+    }
+
     /** Where the values in use come from: 'saved' (web page) or 'env'. */
     public static function sources(): array
     {

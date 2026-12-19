@@ -98,52 +98,78 @@ class IntegrationController
             'title' => 'n8n integration', 'active' => 'integrations', 'st' => $st,
             'channels' => Channel::all(allowed_channel_ids()), 'modes' => N8nService::channelModes(),
             'counts' => N8nService::counts(), 'configured' => N8nService::configured(), 'hook' => N8nService::webhookSummary(),
-            'conn' => ['base' => Setting::get('n8n_base_url'), 'path' => Setting::get('n8n_webhook_path'), 'sources' => N8nService::sources()],
+            'settingRows' => (auth_user()['role'] ?? '') === 'super_admin' ? N8nService::settingRows() : [], 'queuedTasks' => self::queuedAiTasks(),
         ]);
     }
 
-    /** POST: the n8n URL, webhook path and Header Auth secret, saved in the database (Super Admin only). The secret is write-only here. */
+    /** AI tasks that would be sent on the next cron run once an AI-task webhook exists. */
+    private static function queuedAiTasks(): int
+    {
+        try { return (int)db()->query("SELECT COUNT(*) FROM ai_task_requests WHERE status='queued' AND dispatch_status IN ('pending','retry','not_configured')")->fetchColumn(); }
+        catch (\Throwable) { return 0; }
+    }
+
+    /** POST: save ONE n8n setting (or remove the saved value). Super Admin only. Secrets are write-only and stored encrypted. */
     public function saveN8nConnection(): void
     {
         $back = '/integrations/n8n';
         $fail = function (string $m) use ($back): never { flash('danger', $m); redirect($back); };
-        if ((auth_user()['role'] ?? '') !== 'super_admin') $fail('Only a Super Admin can change the n8n connection.');
+        if ((auth_user()['role'] ?? '') !== 'super_admin') $fail('Only a Super Admin can change the n8n settings.');
+
+        $fields = ['webhook_url' => ['N8N_WEBHOOK_URL', ['n8n_base_url', 'n8n_webhook_path']], 'secret' => ['N8N_WEBHOOK_SECRET', ['n8n_secret_enc']],
+                   'ai_tasks_url' => ['N8N_AI_TASKS_WEBHOOK_URL', ['n8n_ai_tasks_url']], 'api_url' => ['N8N_API_URL', ['n8n_api_url']], 'api_key' => ['N8N_API_KEY', ['n8n_api_key_enc']]];
+        $field = is_string($_POST['field'] ?? null) ? $_POST['field'] : '';
+        if (!isset($fields[$field])) $fail('Unknown setting.');
+        [$name, $keys] = $fields[$field];
+
+        $queueOk = function () use ($fail): void {
+            $n = self::queuedAiTasks();
+            if ($n > 0 && input('confirm_queue') !== '1') $fail("$n AI task(s) are waiting and would be sent to this webhook within a minute. Tick the confirmation box, or cancel them in the Command Center first.");
+        };
 
         if (input('reset') === '1') {
-            Setting::set(['n8n_base_url' => '', 'n8n_webhook_path' => '', 'n8n_secret_enc' => '']);
-            AuditService::log('n8n.connection', 'settings', null, 'n8n connection reset to the server (.env) values');
-            flash('success', 'Saved values removed. The .env settings are used again.');
+            if ($field === 'ai_tasks_url' && trim((string)env('N8N_AI_TASKS_WEBHOOK_URL', '')) !== '') $queueOk();
+            Setting::set(array_fill_keys($keys, ''));
+            AuditService::log('n8n.connection', 'settings', null, "$name: saved value removed, .env is used");
+            flash('success', "$name: the saved value was removed. The .env value is used again.");
             redirect($back);
         }
 
-        $base = trim((string)input('base_url'));
-        $path = trim(trim((string)input('webhook_path')), '/');
-        if ($base !== '' && preg_match('~^(.*?)/webhook/([^?#]+)$~', $base, $m)) { $base = $m[1]; if ($path === '') $path = trim($m[2], '/'); } // a pasted full Production URL
-        $base = rtrim($base, '/');
-        if ($base !== '') {
-            $p = parse_url($base);
+        $value = is_string($_POST['value'] ?? null) ? trim($_POST['value']) : '';
+        $generated = $field === 'secret' && input('generate') === '1';
+        if ($generated) $value = bin2hex(random_bytes(32));
+        if ($value === '') $fail("Enter a value for $name.");
+
+        $isUrl = in_array($field, ['webhook_url', 'ai_tasks_url', 'api_url'], true);
+        if ($isUrl) {
+            $p = parse_url($value);
             $schemes = env('APP_ENV') === 'testing' ? ['https', 'http'] : ['https'];
             if (!$p || empty($p['host']) || !in_array($p['scheme'] ?? '', $schemes, true) || isset($p['user']) || isset($p['pass']) || isset($p['query']) || isset($p['fragment'])
-                || str_contains($base, '/webhook-test') || preg_match('/\s/', $base) || strlen($base) > 200) $fail('n8n URL must be your https address, for example https://your-name.app.n8n.cloud (not a test URL).');
+                || preg_match('/\s/', $value) || strlen($value) > 300) $fail("$name must be an https:// address without user name, password or query string.");
+            if (str_contains($value, '/webhook-test')) $fail("$name: use the Production URL, not the test URL.");
+        } elseif (!preg_match($field === 'secret' ? '/^[\x21-\x7E]{16,255}$/' : '/^[\x21-\x7E]{16,2000}$/', $value)) {
+            $fail("$name: at least 16 characters, without spaces.");
         }
-        if ($path !== '' && !preg_match('~^[A-Za-z0-9][A-Za-z0-9_\-/]{0,99}$~', $path)) $fail('Workflow path: letters, numbers, - _ and / only.');
-        if ($base === '' && $path !== '') $fail('Enter the n8n URL together with the workflow path.');
-        $aiTasks = rtrim(trim((string)env('N8N_AI_TASKS_WEBHOOK_URL', '')), '/');
-        if ($base !== '' && $aiTasks !== '' && $aiTasks === $base . '/webhook/' . ($path ?: N8nService::MASTER_PATH)) $fail('That is the AI-task webhook. The message webhook must be a different workflow.');
 
-        $secret = isset($_POST['secret']) && is_string($_POST['secret']) ? $_POST['secret'] : '';
-        $generate = input('generate') === '1';
-        if ($generate) $secret = bin2hex(random_bytes(32));
-        if ($secret !== '' && !preg_match('/^[\x21-\x7E]{16,255}$/', $secret)) $fail('Secret: 16 to 255 characters, without spaces.');
-
-        $save = ['n8n_base_url' => $base, 'n8n_webhook_path' => $base === '' ? '' : ($path ?: N8nService::MASTER_PATH)];
-        if ($secret !== '') {
-            try { $save['n8n_secret_enc'] = EncryptionService::encrypt($secret); }
+        $note = '';
+        if ($field === 'webhook_url') {
+            if (!preg_match('~^(.*?)/webhook/([A-Za-z0-9][A-Za-z0-9_\-/]{0,99}?)/?$~', $value, $m)) $fail("$name must look like https://your-name.app.n8n.cloud/webhook/awan-inbox-csr-events");
+            if (rtrim($value, '/') === rtrim(N8nService::aiTasksUrl(), '/')) $fail('That is the AI-task webhook. The message webhook must be a different workflow.');
+            $save = ['n8n_base_url' => $m[1], 'n8n_webhook_path' => $m[2]];
+        } elseif ($field === 'ai_tasks_url') {
+            if (rtrim($value, '/') === rtrim(N8nService::url(), '/') || basename((string)parse_url($value, PHP_URL_PATH)) === N8nService::MASTER_PATH) $fail('That is the message (Master) webhook. AI tasks need a separate workflow.');
+            $queueOk();
+            $save = ['n8n_ai_tasks_url' => $value];
+        } elseif ($field === 'api_url') {
+            $save = ['n8n_api_url' => rtrim($value, '/')];
+        } else {
+            try { $save = [$keys[0] => EncryptionService::encrypt($value)]; }
             catch (\RuntimeException $e) { $fail($e->getMessage()); }
+            if ($field === 'secret') $note = ' Now put the same value into the n8n Header Auth credential (use Show / Copy below), otherwise messages will be rejected.';
         }
         Setting::set($save);
-        AuditService::log('n8n.connection', 'settings', null, 'n8n connection saved: ' . ($base === '' ? 'URL from .env' : parse_url($base, PHP_URL_HOST) . ' /webhook/' . $save['n8n_webhook_path']) . ($secret !== '' ? ($generate ? ', new secret generated' : ', secret changed') : ', secret unchanged'));
-        flash('success', 'n8n connection saved.' . ($secret !== '' ? ' Now put the same secret into the n8n Header Auth credential (use Show / Copy below), otherwise messages will be rejected.' : ''));
+        AuditService::log('n8n.connection', 'settings', null, "$name saved" . ($isUrl ? ' (' . parse_url($value, PHP_URL_HOST) . ')' : ($generated ? ' (generated)' : '')));
+        flash('success', "$name saved." . $note);
         redirect($back);
     }
 

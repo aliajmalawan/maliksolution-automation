@@ -318,7 +318,9 @@ function redact_secrets(string $s): string {
     static $busy = false;   // reading the saved n8n secret may itself log (database down): never recurse
     if (!$busy) {
         $busy = true;
-        try { if (class_exists(\App\Services\N8nService::class) && strlen($v = \App\Services\N8nService::secret()) >= 6) $s = str_replace($v, '[redacted]', $s); }
+        try {
+            if (class_exists(\App\Services\N8nService::class)) foreach ([\App\Services\N8nService::secret(), \App\Services\N8nService::apiKey()] as $v) if (strlen($v) >= 6) $s = str_replace($v, '[redacted]', $s);
+        }
         catch (\Throwable) {}
         $busy = false;
     }

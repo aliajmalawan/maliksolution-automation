@@ -40,7 +40,7 @@ final class AiTaskCommandService
     /** @return array{0:string,1:string} [state ok|missing|unsafe, message] */
     public static function config(): array
     {
-        $u = trim((string)env('N8N_AI_TASKS_WEBHOOK_URL', ''));
+        $u = N8nService::aiTasksUrl();
         if ($u === '') return ['missing', 'N8N_AI_TASKS_WEBHOOK_URL is not set — tasks stay queued until an n8n AI-task workflow is connected.'];
         $p = parse_url($u);
         if (!$p || empty($p['host']) || !in_array($p['scheme'] ?? '', ['https', 'http'], true) || isset($p['user']) || isset($p['pass'])

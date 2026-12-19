@@ -23,13 +23,13 @@ final class N8nApiService
 {
     public static function base(): string
     {
-        $u = rtrim(trim((string)env('N8N_API_URL', '')), '/');
+        $u = rtrim(N8nService::apiUrl(), '/');
         if ($u === '') return '';
         $https = str_starts_with($u, 'https://');
         if (!$https && !(env('APP_ENV') === 'testing' && str_starts_with($u, 'http://'))) return '';
         return preg_replace('#/api/v1$#', '', $u) . '/api/v1';
     }
-    private static function key(): string { return trim((string)env('N8N_API_KEY', '')); }
+    private static function key(): string { return N8nService::apiKey(); }
 
     public const DEFAULT_PROTECTED = ['Master AI Automation', 'Awan Solutions - WhatsApp Automation', 'Unified Inbox CSR Integration'];
 
@@ -65,7 +65,7 @@ final class N8nApiService
     public static function configured(): bool { return self::base() !== '' && strlen(self::key()) >= 16; }
     public static function problem(): ?string
     {
-        if ((string)env('N8N_API_URL', '') === '') return 'The n8n management API is not configured. It is optional and separate from the webhook: set N8N_API_URL (your n8n base address, for example https://your-name.app.n8n.cloud — not the webhook URL) and N8N_API_KEY. It is only needed for “Update n8n” below.';
+        if (N8nService::apiUrl() === '') return 'The n8n management API is not configured. It is optional and separate from the webhook: set N8N_API_URL (your n8n base address, for example https://your-name.app.n8n.cloud — not the webhook URL) and N8N_API_KEY. It is only needed for “Update n8n” below.';
         if (self::base() === '') return 'N8N_API_URL must be an https:// address.';
         if (strlen(self::key()) < 16) return 'N8N_API_KEY is not set (n8n → Settings → n8n API → Create an API key). The management API is optional and separate from the webhook.';
         return null;

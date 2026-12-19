@@ -1,6 +1,6 @@
 <?php
 /**
- * n8n connection saved from Integrations → n8n (URL, workflow path, secret). Throw-away DB; nothing real is contacted.
+ * n8n connection saved from Integrations → n8n (each setting saved on its own). Throw-away DB; nothing real is contacted.
  *
  *   php tests/n8n_settings.php
  */
@@ -112,59 +112,84 @@ $save = function (string $who, array $f, ?string $csrf = null) use ($APP, &$S, $
 $page = fn(string $who) => http('GET', "$APP/integrations/n8n", ['jar' => $S[$who]['jar']]);
 $in = fn(string $secret) => http('POST', "$APP/api/n8n/action", ['json' => ['action' => 'list_actions'], 'headers' => ['X-Awan-Signature: ' . $secret]])['code'];
 
+$set = fn(string $who, string $field, string $value = '', array $more = []) => $save($who, ['field' => $field, 'value' => $value] + $more);
+$snap = fn() => $all("SELECT skey, svalue FROM settings WHERE skey LIKE 'n8n\\_%' AND svalue<>'' ORDER BY skey");
+$envAi = (string)$env['N8N_AI_TASKS_WEBHOOK_URL'];
+
 g('Nothing saved: .env is used');
 t(N8nService::url() === $envUrl && N8nService::secret() === $envSecret && N8nService::sources() === ['url' => 'env', 'secret' => 'env'], 'URL and secret come from the environment');
+t(N8nService::aiTasksUrl() === $envAi && N8nService::apiUrl() === '' && N8nService::apiKey() === '', 'AI-task and API settings come from the environment');
 t($in($envSecret) === 200, 'n8n can call the Inbox with the .env secret');
-t(str_contains($page('root')['body'], 'Connection setup'), 'a Super Admin sees the setup form');
-t(!str_contains($page('adm')['body'], 'Connection setup'), 'an Admin does not see it');
+$html = $page('root')['body'];
+t(str_contains($html, 'id="n8n-settings"') && str_contains($html, 'Edit settings') && !str_contains($html, $envSecret), 'a Super Admin sees the editor, without the secret in it');
+foreach (['N8N_WEBHOOK_URL', 'N8N_WEBHOOK_SECRET', 'N8N_AI_TASKS_WEBHOOK_URL', 'N8N_API_URL', 'N8N_API_KEY'] as $name) t(str_contains($html, ">$name</code>"), "there is a row for $name");
+t(!str_contains($page('adm')['body'], 'id="n8n-settings"'), 'an Admin does not see it');
 
 g('Who may save');
-$save('adm', ['base_url' => 'https://other.example', 'webhook_path' => 'x', 'secret' => str_repeat('a', 32)]);
-t($val('n8n_base_url') === '' && $val('n8n_secret_enc') === '', 'an Admin cannot save (nothing stored)');
-$save('agA', ['base_url' => 'https://other.example']);
-t($val('n8n_base_url') === '', 'an agent cannot save');
-$save('root', ['base_url' => 'https://other.example'], 'wrong-token');
-t($val('n8n_base_url') === '', 'a save without a valid CSRF token is refused');
+$set('adm', 'webhook_url', 'https://other.example/webhook/x');
+$set('adm', 'secret', str_repeat('a', 32));
+$set('agA', 'api_url', 'https://other.example');
+$save('root', ['field' => 'webhook_url', 'value' => 'https://other.example/webhook/x'], 'wrong-token');
+t($snap() === [], 'Admin, agent and a bad CSRF token store nothing');
 
-g('Save');
+g('Each setting is saved on its own');
+$r = $set('root', 'webhook_url', 'https://computech.example.test/webhook/awan-inbox-csr-events/');
+t($r['code'] === 302 && N8nService::url() === 'https://computech.example.test/webhook/awan-inbox-csr-events' && N8nService::secret() === $envSecret, 'webhook URL saved, secret untouched');
 $new = 'Saved-Secret_' . bin2hex(random_bytes(12));
-$r = $save('root', ['base_url' => 'https://computech.example.test/', 'webhook_path' => '/awan-inbox-csr-events/', 'secret' => $new]);
-t($r['code'] === 302 && N8nService::url() === 'https://computech.example.test/webhook/awan-inbox-csr-events', 'the webhook URL is built from the saved URL and path');
-t(N8nService::secret() === $new && N8nService::sources() === ['url' => 'saved', 'secret' => 'saved'], 'the saved secret is used');
-t($val('n8n_secret_enc') !== '' && !str_contains($val('n8n_secret_enc'), $new), 'the secret is stored encrypted, never in plain text');
+$set('root', 'secret', $new);
+t(N8nService::secret() === $new && N8nService::sources() === ['url' => 'saved', 'secret' => 'saved'] && str_contains(N8nService::url(), 'computech'), 'secret saved, URL untouched');
+t($val('n8n_secret_enc') !== '' && !str_contains($val('n8n_secret_enc'), $new), 'the secret is stored encrypted');
 t($in($new) === 200 && $in($envSecret) === 401, 'incoming n8n calls must now use the saved secret');
+$set('root', 'ai_tasks_url', 'https://computech.example.test/webhook/nora-ai-tasks');
+t(N8nService::aiTasksUrl() === 'https://computech.example.test/webhook/nora-ai-tasks', 'AI-task webhook saved');
+t(App\Services\AiTaskCommandService::config()[0] === 'ok', 'the Command Center uses the saved AI-task webhook');
+$key = 'n8n_api_' . bin2hex(random_bytes(20));
+$set('root', 'api_url', 'https://computech.example.test/');
+$set('root', 'api_key', $key);
+t(N8nService::apiUrl() === 'https://computech.example.test' && N8nService::apiKey() === $key && !str_contains($val('n8n_api_key_enc'), $key), 'API URL saved; API key saved encrypted');
+t(App\Services\N8nApiService::problem() === null, 'the management API accepts the saved values');
 $html = $page('root')['body'];
-t(!str_contains($html, $new) && str_contains($html, 'computech.example.test'), 'the page shows the URL but never contains the secret');
-t((int)$one('SELECT COUNT(*) FROM audit_logs WHERE action=?', ['n8n.connection']) === 1 && (int)$one('SELECT COUNT(*) FROM audit_logs WHERE details LIKE ?', ["%$new%"]) === 0, 'the change is audit-logged without the secret');
-t(!str_contains(redact_secrets("boom $new boom"), $new), 'the saved secret is redacted from logs');
+t(!str_contains($html, $new) && !str_contains($html, $key) && str_contains($html, 'nora-ai-tasks'), 'the page shows URLs but never the secret or API key');
+t((int)$one('SELECT COUNT(*) FROM audit_logs WHERE action=?', ['n8n.connection']) === 5 && (int)$one('SELECT COUNT(*) FROM audit_logs WHERE details LIKE ? OR details LIKE ?', ["%$new%", "%$key%"]) === 0, 'every change is audit-logged without secrets');
+t(!str_contains(redact_secrets("boom $new $key"), $new) && !str_contains(redact_secrets("boom $key"), $key), 'saved secret and API key are redacted from logs');
 $reveal = http('POST', "$APP/dashboard/n8n-secret", ['jar' => $S['root']['jar'], 'headers' => ['X-CSRF-Token: ' . $S['root']['csrf'], 'Accept: application/json']]);
 t(($reveal['json']['secret'] ?? '') === $new, 'Show / Copy gives the Super Admin the saved secret for n8n');
 
-$save('root', ['base_url' => 'https://computech.example.test', 'webhook_path' => '', 'secret' => '']);
-t(N8nService::secret() === $new && N8nService::url() === 'https://computech.example.test/webhook/awan-inbox-csr-events', 'empty secret keeps the current one; empty path means the Master path');
-$save('root', ['base_url' => 'https://second.example.test/webhook/my-path', 'webhook_path' => '', 'secret' => '']);
-t(N8nService::url() === 'https://second.example.test/webhook/my-path', 'a pasted full Production URL is split into URL and path');
-
 g('Refused input changes nothing');
-$before = [$val('n8n_base_url'), $val('n8n_webhook_path'), $val('n8n_secret_enc')];
-foreach (['not a URL' => ['base_url' => 'computech'], 'other scheme' => ['base_url' => 'ftp://x.example'], 'credentials in URL' => ['base_url' => 'https://u:p@x.example'],
-          'test URL' => ['base_url' => 'https://x.example/webhook-test/a'], 'query string' => ['base_url' => 'https://x.example?a=1'], 'bad path' => ['base_url' => 'https://x.example', 'webhook_path' => '../a b'],
-          'short secret' => ['base_url' => 'https://x.example', 'secret' => 'short'], 'secret with a space' => ['base_url' => 'https://x.example', 'secret' => 'aaaaaaaaaaaaaaaa bbbb'],
-          'path without URL' => ['base_url' => '', 'webhook_path' => 'abc']] as $why => $f) {
-    $save('root', $f);
-    t([$val('n8n_base_url'), $val('n8n_webhook_path'), $val('n8n_secret_enc')] === $before, "refused: $why");
+$before = $snap();
+foreach ([['nope', 'x', 'unknown setting'], ['webhook_url', 'computech', 'not a URL'], ['webhook_url', 'ftp://x.example/webhook/a', 'other scheme'], ['webhook_url', 'https://u:p@x.example/webhook/a', 'credentials in URL'],
+          ['webhook_url', 'https://x.example/webhook-test/a', 'test URL'], ['webhook_url', 'https://x.example/webhook/a?b=1', 'query string'], ['webhook_url', 'https://x.example', 'no /webhook/ path'],
+          ['webhook_url', 'https://computech.example.test/webhook/nora-ai-tasks', 'the AI-task webhook'], ['ai_tasks_url', 'https://computech.example.test/webhook/awan-inbox-csr-events', 'the Master webhook'],
+          ['ai_tasks_url', 'https://other.example/webhook/awan-inbox-csr-events', 'the Master path elsewhere'], ['secret', 'short', 'short secret'], ['secret', 'aaaaaaaaaaaaaaaa bbbb', 'secret with a space'],
+          ['api_url', 'computech', 'bad API URL'], ['api_key', 'short', 'short API key'], ['api_key', '', 'empty value']] as [$field, $value, $why]) {
+    $set('root', $field, $value);
+    t($snap() === $before, "refused: $why");
 }
 
+g('Waiting AI tasks need a confirmation');
+$set('root', 'ai_tasks_url', '', ['reset' => '1']);
+t(N8nService::aiTasksUrl() === $envAi, 'removing the saved value falls back to .env');
+$agent = (int)$one('SELECT id FROM ai_agents ORDER BY id LIMIT 1');
+$cols = $all('SHOW COLUMNS FROM ai_task_requests'); $row = ['status' => 'queued', 'dispatch_status' => 'not_configured', 'agent_id' => $agent];
+foreach ($cols as $c) if (!isset($row[$c['Field']]) && $c['Null'] === 'NO' && $c['Default'] === null && !str_contains($c['Extra'], 'auto_increment'))
+    $row[$c['Field']] = preg_match('/int|decimal/', $c['Type']) ? $U['root'] : (preg_match('/date|time/', $c['Type']) ? date('Y-m-d H:i:s') : substr(bin2hex(random_bytes(16)), 0, 32));
+$exec('INSERT INTO ai_task_requests (' . implode(',', array_keys($row)) . ') VALUES (' . implode(',', array_fill(0, count($row), '?')) . ')', array_values($row));
+t(str_contains($page('root')['body'], 'name="confirm_queue"'), 'the page warns that tasks are waiting');
+$set('root', 'ai_tasks_url', 'https://computech.example.test/webhook/nora-ai-tasks');
+t($val('n8n_ai_tasks_url') === '', 'refused without the confirmation');
+$set('root', 'ai_tasks_url', 'https://computech.example.test/webhook/nora-ai-tasks', ['confirm_queue' => '1']);
+t($val('n8n_ai_tasks_url') !== '', 'saved after confirming');
+
 g('Generate, unreadable secret, reset');
-$save('root', ['base_url' => 'https://computech.example.test', 'generate' => '1']);
+$set('root', 'secret', '', ['generate' => '1']);
 $gen = N8nService::secret();
 t(preg_match('/^[0-9a-f]{64}$/', $gen) === 1 && $gen !== $new && $in($gen) === 200, 'a generated secret is saved and works');
 $enc = $val('n8n_secret_enc');
 Setting::set(['n8n_secret_enc' => base64_encode(random_bytes(60))]);
 t(N8nService::secret() === '' && !N8nService::configured() && $in($envSecret) === 503, 'a secret that cannot be decrypted fails closed (no silent fallback to .env)');
 Setting::set(['n8n_secret_enc' => $enc]);
-$save('root', ['reset' => '1']);
-t(N8nService::url() === $envUrl && N8nService::secret() === $envSecret && $val('n8n_secret_enc') === '' && $in($envSecret) === 200, '"Use .env settings again" removes the saved values');
+foreach (['secret', 'webhook_url', 'api_url', 'api_key'] as $field) $set('root', $field, '', ['reset' => '1']);
+t(N8nService::url() === $envUrl && N8nService::secret() === $envSecret && N8nService::apiKey() === '' && $in($envSecret) === 200, 'removing the saved values returns to .env');
 
 echo "\n" . ($fail === 0 ? 'PASS' : 'FAIL') . ": $pass checks passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);
