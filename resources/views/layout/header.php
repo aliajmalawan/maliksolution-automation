@@ -72,6 +72,7 @@ $styles = $styles ?? [];
         <a class="nav-link <?= ($active ?? '') === $key ? 'active' : '' ?>" href="<?= url($href) ?>"<?= ($active ?? '') === $key ? ' aria-current="page"' : '' ?>>
           <i class="fa-solid <?= $icon ?>"></i><span><?= e($text) ?></span>
           <?php if ($key === 'inbox'): ?><span class="badge rounded-pill ms-auto d-none" id="nav-unread" style="background:var(--gold);color:var(--navy)">0</span><?php endif; ?>
+          <?php if ($key === 'handover'): ?><span class="badge rounded-pill ms-auto d-none text-bg-danger" id="nav-handover" title="Handovers waiting for a person">0</span><?php endif; ?>
         </a>
       <?php endforeach; ?>
     <?php endforeach; ?>

@@ -77,8 +77,13 @@ function chat_change_is_approved(string $root): bool
         "if (!$" . "st->fetchColumn()) json_out(['ok' => false, 'error' => 'That agent cannot access this number'], 422);",
     ];
     foreach (removed_lines($root, 'app/Controllers/ChatController.php') as $l) if (!in_array($l, $allowed, true)) return false;
+    // Human Workforce Phase 1 review: the only added pause/resume lines allowed in ChatController (the Resume AI button's authorization and housekeeping).
+    $approvedResume = [
+        "if ((" . "$" . "deny = \\App\\Services\\HandoverService::resumeDenied(" . "$" . "conv, (int)auth_user()['id'], (string)" . "$" . "this->body('confirm', '') === '1')) !== null) json_out(" . "$" . "deny[1], " . "$" . "deny[0]);",
+        '\\App\\Services\\HandoverService::closeResumed();',
+    ];
     $diff = (string)shell_exec('git -C ' . escapeshellarg($root) . ' diff -U0 ' . release_base($root) . ' -- app/Controllers/ChatController.php');
-    foreach (preg_split('/\r?\n/', $diff) as $l) if ($l !== '' && in_array($l[0], ['+', '-'], true) && !str_starts_with($l, '+++') && !str_starts_with($l, '---') && preg_match('/pauseAi|resumeAi|ai_paused|aiAllowed/', $l)) return false;
+    foreach (preg_split('/\r?\n/', $diff) as $l) if ($l !== '' && in_array($l[0], ['+', '-'], true) && !str_starts_with($l, '+++') && !str_starts_with($l, '---') && preg_match('/pauseAi|resumeAi|ai_paused|aiAllowed|resume|pause|HandoverService/i', $l) && !in_array(ltrim(substr($l, 1)), $approvedResume, true)) return false;
     return true;
 }
 

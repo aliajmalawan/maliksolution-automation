@@ -241,7 +241,7 @@ $git = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root
 foreach (['app/Services/ConversationService.php', 'app/Services/N8nService.php', 'app/Controllers/N8nController.php', 'app/Controllers/AuthController.php', 'app/Controllers/AgentController.php',
           'app/Models/Permissions.php', 'app/Services/WebhookService.php', 'app/Services/WhatsAppService.php', 'public/webhooks/whatsapp.php', 'public/index.php'] as $f)
     t($f === 'app/Services/N8nService.php' ? n8n_change_is_approved($root) : protected_changed($root, escapeshellarg($f)) === '', $f === 'app/Services/N8nService.php' ? "$f differs from the base only by the approved rules_ai change" : "$f is identical to the release base");
-t($git('status --porcelain -- database') === '', 'no migration and no table was added (the existing users / agent_channels / conversations / conversation_assignments are used)');
+t($git('status --porcelain -- database ":!database/migrations/037_handover_phase1.php" ":!database/rollback/037_handover_phase1_down.sql"') === '', 'no migration and no table was added for this feature (the existing users / agent_channels / conversations / conversation_assignments are used); the approved handover migration 037 is the only exception');
 
 echo "\n" . ($fail === 0 ? 'PASS' : 'FAIL') . ": $pass checks passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

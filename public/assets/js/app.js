@@ -219,18 +219,25 @@ document.addEventListener('DOMContentLoaded', () => {
       if (r === 'granted') setPref('desktop', '1'); else { e.target.checked = false; setPref('desktop', '0'); App.toast('Your browser blocked notifications for this site. Allow them in the address-bar site settings.', 'warning'); }
     });
   }
-  const bell = $('bellCount'); let lastCount = null, firstLoad = true;
+  const bell = $('bellCount'); let lastCount = null, lastHandover = null, firstLoad = true;
   const baseTitle = document.title;
   if (bell) App.realtime.watch('notifications', {
     interval: App.refresh(1.7),
     fetch: () => App.api('/api/notifications', { quiet: true }),
     onData: r => {
-      bell.textContent = r.count > 99 ? '99+' : r.count; bell.classList.toggle('d-none', !r.count);
-      document.title = (r.count && App.cfg.titleCount ? `(${r.count}) ` : '') + baseTitle.replace(/^\(\d+\)\s/, '');
+      // handovers waiting for a person (additive field; polling only runs while this page is open and visible, so it never reaches a closed Inbox)
+      const ho = r.handover || { count: 0, urgent: 0, items: [] };
+      const total = r.count + ho.count;
+      const navHo = $('nav-handover'); if (navHo) { navHo.textContent = ho.count > 99 ? '99+' : ho.count; navHo.classList.toggle('d-none', !ho.count); navHo.classList.toggle('text-bg-danger', !!ho.urgent || !!ho.overdue); navHo.classList.toggle('text-bg-warning', !ho.urgent && !ho.overdue); }
+      bell.textContent = total > 99 ? '99+' : total; bell.classList.toggle('d-none', !total);
+      document.title = (total && App.cfg.titleCount ? `(${total}) ` : '') + baseTitle.replace(/^\(\d+\)\s/, '');
       if (!firstLoad && lastCount !== null && r.count > lastCount && r.items[0]) { App.toast(`New message — ${r.items[0].title}`, 'info', 4000); notifyNew(r.items[0]); }
-      firstLoad = false; lastCount = r.count;
+      if (!firstLoad && lastHandover !== null && ho.count > lastHandover && ho.items[0]) { App.toast(ho.items[0].title, ho.urgent ? 'danger' : 'warning', 6000); notifyNew({ title: ho.items[0].title, body: ho.items[0].body, url: ho.items[0].url }); }
+      firstLoad = false; lastCount = r.count; lastHandover = ho.count;
       const list = $('bellList');
-      let html = r.items.map(i => `<a class="notif-item" href="${App.esc(i.url)}">
+      let html = ho.items.map(i => `<a class="notif-item" href="${App.esc(i.url)}">
+          <div class="d-flex justify-content-between"><span class="fw-semibold small">${App.esc(i.title)}</span><span class="badge ${i.urgent || i.overdue ? 'text-bg-danger' : 'text-bg-warning'}">${i.overdue ? 'overdue' : (i.urgent ? 'urgent' : 'handover')}</span></div>
+          <div class="small text-muted text-truncate">${App.esc(i.body || '')}</div></a>`).join('') + r.items.map(i => `<a class="notif-item" href="${App.esc(i.url)}">
           <div class="d-flex justify-content-between"><span class="fw-semibold small">${App.esc(i.title)}</span><span class="unread-badge">${i.unread}</span></div>
           <div class="small text-muted text-truncate">${App.esc(i.body || '')}</div>
           <span class="chip" style="background:${App.esc(i.color)}">${App.esc(i.channel)}</span></a>`).join('');

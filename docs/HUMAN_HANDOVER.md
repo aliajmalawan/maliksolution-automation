@@ -1,7 +1,7 @@
 # Human handover (Phase 7)
 
 When the AI cannot resolve a case it passes the conversation to the support team. The pause/resume services are **not changed**:
-`N8nService::pauseAi()` / `resumeAi()`, `ChatController` and `ConversationService::assign()` are only *called*.
+`N8nService::pauseAi()` / `resumeAi()` and `ConversationService::assign()` are only *called*. `ChatController::resumeAi` received one reviewed authorization guard (see HUMAN_HANDOVER_PHASE1.md).
 
 ## Flow
 
@@ -23,8 +23,10 @@ Reason codes: `no_answer`, `customer_asked`, `complaint`, `technical`, `billing`
 
 ## Notification (existing mechanism only)
 There is no e-mail or WhatsApp staff notifier in this system and none was invented. Staff are told through what the inbox already has:
-the internal note, the "Follow-up" flag, the unread chat in the assigned agent's bell, the realtime inbox event, and the new **Human handover** page
+the internal note, the "Follow-up" flag, the unread chat in the assigned agent's bell, and the **Human handover** page
 (`/handover`, sidebar → Manage). If you want an e-mail/WhatsApp alert, that is a separate decision and a separate integration.
+
+> **Phase 1 (migration 037)** adds priority, answer times, a preferred agent, Inbox notification records and badge / bell indicators: see `HUMAN_HANDOVER_PHASE1.md`. The browser polls only while the Inbox is open (the realtime publisher has no driver), so a closed Inbox is not reached.
 
 ## Human handover page
 Tabs: all open · waiting for an agent · mine · closed. Each row: customer, reason, summary, responsible agent, handover time (and who closed it and when).
@@ -33,7 +35,7 @@ Visibility follows the inbox rules (number access; agents only see their own and
 * **Take it** (`POST /handover/claim`): assigns the chat to you if it is unassigned; refused if a colleague has it. The AI stays paused.
 * **Resume AI** (`POST /handover/resume`): allowed for the agent who has the chat, or for staff with `agents.monitor` / `automation.manage`. Uses the existing `resumeAi()`,
   checks that the pause was really lifted, then closes the record (who, when, optional note). For *customer asked for a person, complaint, sensitive, billing* an explicit confirmation is required.
-* The normal **Resume AI** button in the inbox still works as before; the handover record then closes itself ("AI resumed from the inbox").
+* The normal **Resume AI** button in the inbox now follows the same rule (holder or supervisor; confirmation for sensitive reasons); the handover record then closes itself ("AI resumed from the inbox").
 * A later escalation of the same chat creates a new record; history is kept.
 
 ## Database

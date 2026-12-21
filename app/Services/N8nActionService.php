@@ -23,7 +23,8 @@ class N8nActionService
         'escalate'        => 'Hand a WhatsApp conversation to a human agent: the AI stops replying in it, the chat is flagged for follow-up in the inbox and the escalation '
             . 'appears on the AI Employees dashboard. params: conversation_id (required), reason (optional, max 200 chars, shown to the agent), '
             . 'reason_code (optional: no_answer|customer_asked|complaint|technical|billing|sensitive|low_confidence|other), summary (optional, max 700 chars: what the customer needs and what was already tried). '
-            . 'The handover is recorded, the chat is assigned to an online agent or queued, and the response says which (handover.assignment).',
+            . 'priority (optional: urgent|normal, default normal; urgent_flag true also means urgent). The handover is recorded, the chat is assigned to the preferred agent (if one is chosen and online) or queued, and the response says which (handover.assignment). '
+            . 'The response says human_notified:false: only an Inbox notification is recorded, nobody is told outside the Inbox; never tell the customer that a person has been informed.',
         'csr_knowledge'   => 'CSR Agent: search the APPROVED company knowledge. params: query (required: the customer\'s question, any language, max 300 chars), limit (optional 1-5). '
             . 'Returns found true/false and the entries. Answer only from the entries; when found is false say you do not have the information and escalate.',
         'csr_context'     => 'CSR Agent: the recent turns of one conversation, whether the AI may reply right now (pause / human takeover), the last AI replies (do not repeat them) '
@@ -85,20 +86,29 @@ class N8nActionService
         if ($conv < 1) throw new \InvalidArgumentException('conversation_id is required');
         $st = db()->prepare('SELECT id FROM conversations WHERE id=?'); $st->execute([$conv]);
         if (!$st->fetchColumn()) return [404, ['ok' => false, 'error' => 'Conversation not found']];
-        $paused = N8nService::pauseAi($conv, 'ai_escalated', $reason ?: null);
+        $priority = (($p['priority'] ?? '') === 'urgent' || !empty($p['urgent_flag'])) ? 'urgent' : 'normal';
+        $paused = N8nService::pauseAi($conv, 'ai_escalated', $reason ?: null);   // atomic: UPDATE ... WHERE ai_paused=0, only one caller wins
         if ($paused) {
             db()->prepare('INSERT INTO internal_notes (conversation_id,user_id,note) VALUES (?,NULL,?)')->execute([$conv, 'AI assistant escalated this conversation to a human' . ($reason ? ': ' . $reason : '.')]);
             db()->prepare("UPDATE conversations SET follow_up_at=COALESCE(follow_up_at, NOW()), follow_up_reason=COALESCE(follow_up_reason, ?) WHERE id=?")->execute([mb_substr('AI escalated' . ($reason ? ': ' . $reason : ''), 0, 160), $conv]);
             RealtimePublisher::publish('inbox', ['conversation_id' => $conv, 'event' => 'conversation.escalated']);
         }
-        $handover = null;
-        if ($paused && HandoverService::ready()) {   // the record of who/why/when and the assignment or queue; the pause above already happened and is not affected by a failure here
+        $handover = null; $raised = false;
+        // A concurrent escalation may have won the pause but not yet written the handover record: record() is idempotent (one open record per
+        // conversation, priority only ever raised), so whichever path runs it, the final priority is the highest requested.
+        $byEscalation = $paused;
+        if (!$paused) { $r = db()->prepare('SELECT ai_paused, ai_paused_reason FROM conversations WHERE id=?'); $r->execute([$conv]); $r = $r->fetch(); $byEscalation = $r && (int)$r['ai_paused'] === 1 && $r['ai_paused_reason'] === 'ai_escalated'; }
+        if ($byEscalation && HandoverService::ready()) {   // the record of who/why/when and the assignment or queue; the pause above already happened and is not affected by a failure here
             try {
-                $h = HandoverService::record($conv, (string)($p['reason_code'] ?? 'other'), $reason ?: null, isset($p['summary']) ? (string)$p['summary'] : null, 'ai');
-                $handover = ['id' => $h['event_id'], 'assignment' => $h['assignment'], 'agent_assigned' => $h['agent_id'] !== null];
+                $h = HandoverService::record($conv, (string)($p['reason_code'] ?? 'other'), $reason ?: null, isset($p['summary']) ? (string)$p['summary'] : null, 'ai', $priority);
+                $raised = !empty($h['raised']);
+                if ($paused || $h['created']) $handover = ['id' => $h['event_id'], 'assignment' => $h['assignment'], 'agent_assigned' => $h['agent_id'] !== null, 'priority' => $h['priority'], 'sla_due_at' => $h['sla_due_at']];
             } catch (\Throwable $e) { log_error('handover record failed (conv ' . $conv . '): ' . $e->getMessage()); }
         }
-        return [200, ['ok' => true, 'conversation_id' => $conv, 'escalated' => $paused, 'already_with_human' => !$paused, 'handover' => $handover]];
+        if (!$paused && !$byEscalation && $priority === 'urgent' && HandoverService::ready()) { try { $raised = HandoverService::raisePriority($conv, 'urgent'); } catch (\Throwable $e) { log_error('handover priority raise failed: ' . $e->getMessage()); } }
+        // human_notified is always false: phase 1 records an Inbox notification only. Callers must not claim a person was told.
+        return [200, ['ok' => true, 'conversation_id' => $conv, 'escalated' => $paused, 'already_with_human' => !$paused, 'handover' => $handover, 'priority_raised' => $raised,
+            'inbox_notification' => $handover ? 'recorded' : 'none', 'human_notified' => false]];
     }
 
     private static function channels(): array

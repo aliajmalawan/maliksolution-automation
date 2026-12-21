@@ -53,7 +53,9 @@ class ApiController
 
         $failed = (int)db()->query("SELECT COUNT(*) FROM messages m JOIN conversations cv ON cv.id=m.conversation_id
                 WHERE m.status='failed' AND m.timestamp>=NOW()-INTERVAL 1 DAY$scope")->fetchColumn();
-        json_out(['ok' => true, 'count' => array_sum(array_column($items, 'unread')), 'items' => $items, 'failed' => $failed]);
+        $out = ['ok' => true, 'count' => array_sum(array_column($items, 'unread')), 'items' => $items, 'failed' => $failed];
+        if (\App\Services\HandoverNotifyService::allowed()) $out['handover'] = \App\Services\HandoverNotifyService::forUser((int)$me);   // additive: handovers waiting for a person
+        json_out($out);
     }
 
     /** Heartbeat + optional state change (online | away | offline). */

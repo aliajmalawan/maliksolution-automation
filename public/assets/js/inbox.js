@@ -458,7 +458,13 @@
     if (!st.conv || !st.conv.ai) return;
     const pause = !st.conv.ai.paused;
     try {
-      await api(pause ? '/api/ai/pause' : '/api/ai/resume', { method: 'POST', json: { conversation_id: st.conv.id } });
+      const body = { conversation_id: st.conv.id };
+      try { await api(pause ? '/api/ai/pause' : '/api/ai/resume', { method: 'POST', json: body }); }
+      catch (e) {
+        // a handover opened for a sensitive reason needs an explicit "this is resolved" before the AI answers again
+        if (pause || !(e.data && e.data.needs_confirmation) || !window.confirm(e.message)) throw e;
+        await api('/api/ai/resume', { method: 'POST', json: { ...body, confirm: '1' } });
+      }
       st.conv.ai.paused = pause; setConv(st.conv);
       toast(pause ? 'You took over — the AI will not reply in this chat.' : 'The AI will answer this chat again.');
     } catch (e) { toast(e.message); }

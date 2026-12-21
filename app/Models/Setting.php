@@ -27,6 +27,8 @@ class Setting
         'notify_desktop' => '0',       // allow browser desktop alerts (each user opts in)
         'notify_title_count' => '1',   // show the unread count in the browser tab title
         'support_email' => '',
+        // Human handover (Handover screen, needs automation.manage). preferred user id: empty = not chosen (the previous auto-assign rule applies).
+        'handover_preferred_user_id' => '', 'handover_sla_urgent_minutes' => '5', 'handover_sla_normal_minutes' => '30',
         'auto_close_days' => '0',      // 0 = never auto-close inactive conversations
         'log_retention_days' => '90',
         // automation

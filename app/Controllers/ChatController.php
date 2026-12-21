@@ -401,7 +401,9 @@ class ChatController
     public function resumeAi(): void
     {
         $conv = $this->conv();
+        if (($deny = \App\Services\HandoverService::resumeDenied($conv, (int)auth_user()['id'], (string)$this->body('confirm', '') === '1')) !== null) json_out($deny[1], $deny[0]);
         \App\Services\N8nService::resumeAi((int)$conv['id']);
+        \App\Services\HandoverService::closeResumed();
         $this->systemNote((int)$conv['id'], 'resumed the AI assistant');
         AuditService::log('conversation.ai_resume', 'conversation', (int)$conv['id']);
         json_out(['ok' => true]);

@@ -81,6 +81,7 @@ return [
     ['POST', '/ai-employees/csr/starter',    [CsrAgentController::class, 'starter'], $perm('automation.manage')],
     ['GET',  '/handover',         [HandoverController::class, 'index'],  $perm('conversations.reply|conversations.assign|agents.monitor')],
     ['POST', '/handover/claim',   [HandoverController::class, 'claim'],  $perm('conversations.reply')],
+    ['POST', '/handover/settings', [HandoverController::class, 'settings'], $perm('automation.manage')],   // preferred agent + SLA minutes
     ['POST', '/handover/resume',  [HandoverController::class, 'resume'], $perm('conversations.reply|agents.monitor|automation.manage')],
     ['GET',  '/ai-employees/stats',    [AiAgentController::class, 'stats'],   $perm('reports.view|automation.manage')],
     ['GET',  '/ai-employees/view',     [AiAgentController::class, 'show'],    $perm('reports.view|automation.manage')],
