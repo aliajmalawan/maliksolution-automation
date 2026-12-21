@@ -59,7 +59,7 @@ $fp = function () use ($all, $one): array {
     $real = $one("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='users' AND COLUMN_NAME='password_changed_at'") ? ',password_changed_at' : '';
     return [
         'users (all)' => $one('SELECT COUNT(*) FROM users') . ' rows, ' . $h("SELECT id,name,email,password,role_id,status,must_change_password$real FROM users ORDER BY id"),
-        'users 25/26/27' => $one('SELECT COUNT(*) FROM users WHERE id IN (25,26,27)') . ' rows, ' . $h("SELECT id,email,password,role_id,status,must_change_password$real,last_login FROM users WHERE id IN (25,26,27) ORDER BY id"),
+        'users 25/26/27' => $one('SELECT COUNT(*) FROM users WHERE id IN (25,26,27)') . ' rows, ' . $h("SELECT id,email,password,role_id,status,must_change_password$real FROM users WHERE id IN (25,26,27) ORDER BY id"),
         'teams' => $one('SELECT COUNT(*) FROM teams') . ' rows, ' . $h('SELECT * FROM teams ORDER BY id'),
         'team_members' => $one('SELECT COUNT(*) FROM team_members') . ' rows, ' . $h('SELECT * FROM team_members ORDER BY team_id,user_id'),
         'role_permissions' => $one('SELECT COUNT(*) FROM role_permissions') . ' rows, ' . $h('SELECT * FROM role_permissions ORDER BY role_id,permission_id'),
