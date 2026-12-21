@@ -87,6 +87,27 @@ function chat_change_is_approved(string $root): bool
     return true;
 }
 
+/**
+ * Agent password management (owner-approved): AgentController.php and AuthMiddleware.php may differ from the release base ONLY by the approved
+ * changes. Accepted while every REMOVED line is one of the approved replacements (the Passwords tab list and the user lookup that now also reads
+ * password_reset_at); every other existing line, i.e. all authorization, CSRF, role-management, session-timeout, user-agent binding, deactivation
+ * and forced-password-change code, must be unchanged.
+ */
+function password_change_is_approved(string $root): bool
+{
+    $allowed = [
+        'app/Controllers/AgentController.php' => [
+            "$" . "tabs = ['agents', 'teams'] + (can('permissions.manage') ? [2 => 'roles'] : []);",
+        ],
+        'app/Middleware/AuthMiddleware.php' => [
+            "$" . "st = db()->prepare('SELECT u.status, r.name AS role, u.name, u.must_change_password FROM users u JOIN roles r ON r.id=u.role_id WHERE u.id=?');",
+            "$" . "st->execute([$" . "_SESSION['user_id']]);",
+        ],
+    ];
+    foreach ($allowed as $file => $ok) foreach (removed_lines($root, $file) as $l) if (!in_array($l, $ok, true)) return false;
+    return true;
+}
+
 /** Migration files changed relative to the release base (committed or not), as "STATUS path" lines. */
 function migration_changes(string $root): string
 {

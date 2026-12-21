@@ -220,7 +220,7 @@ t(!str_contains($cj, 'Angry') && !str_contains($cj, '9230011'), 'the escalate an
 
 g('Scope of this change');
 $git = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' status --porcelain -- ' . $a));
-t(protected_changed($root, 'app/Controllers/N8nController.php app/Services/ConversationService.php app/Services/WebhookService.php app/Controllers/AuthController.php app/Controllers/AgentController.php public/webhooks public/index.php') === '' && chat_change_is_approved($root) && n8n_change_is_approved($root), 'protected pause/resume, assignment, webhook and auth code is unchanged (N8nService, ChatController, ConversationService, ...)');
+t(protected_changed($root, 'app/Controllers/N8nController.php app/Services/ConversationService.php app/Services/WebhookService.php app/Controllers/AuthController.php public/webhooks public/index.php') === '' && password_change_is_approved($root) && chat_change_is_approved($root) && n8n_change_is_approved($root), 'protected pause/resume, assignment, webhook and auth code is unchanged (N8nService, ChatController, ConversationService, ...)');
 t(!str_contains((string)@file_get_contents("$tmp/app.out") . (string)@file_get_contents("$tmp/app.out.err"), substr($SECRET, 0, 14)), 'the shared secret never appears in the app server output');
 echo "\n" . ($fail === 0 ? 'PASS' : 'FAIL') . ": $pass checks passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

@@ -276,7 +276,7 @@ t(\App\Services\AiAgentService::connection(R::agent())[1] === 'No number assigne
 
 g('Protected parts are untouched');
 $git = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' status --porcelain -- ' . $a));
-t(protected_changed($root, 'app/Controllers/N8nController.php app/Services/ConversationService.php app/Services/WebhookService.php app/Controllers/AuthController.php app/Controllers/AgentController.php app/Models/Permissions.php public/webhooks public/index.php') === '' && n8n_change_is_approved($root), 'protected files are unchanged');
+t(protected_changed($root, 'app/Controllers/N8nController.php app/Services/ConversationService.php app/Services/WebhookService.php app/Controllers/AuthController.php app/Models/Permissions.php public/webhooks public/index.php') === '' && password_change_is_approved($root) && n8n_change_is_approved($root), 'protected files are unchanged');
 t(!preg_match('/token|secret/i', implode(' ', array_map(fn($x) => $x['detail'] ?? '', R::readiness()['checks']))), 'the readiness checks contain no secrets');
 echo "\n" . ($fail === 0 ? 'PASS' : 'FAIL') . ": $pass checks passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

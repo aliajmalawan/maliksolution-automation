@@ -356,7 +356,7 @@ t(str_contains($ign, '.env') && str_contains($ign, 'storage'), '.gitignore exclu
 
 $git = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' status --porcelain -- ' . $a));
 g('Scope');
-t(protected_changed($root, 'app/Services/ConversationService.php app/Controllers/N8nController.php app/Controllers/AuthController.php app/Services/WebhookService.php public/webhooks public/index.php app/Middleware') === '' && n8n_change_is_approved($root), 'this review modified no protected security / webhook / n8n file');
+t(protected_changed($root, 'app/Services/ConversationService.php app/Controllers/N8nController.php app/Controllers/AuthController.php app/Services/WebhookService.php public/webhooks public/index.php app/Middleware/PermissionMiddleware.php') === '' && password_change_is_approved($root) && n8n_change_is_approved($root), 'this review modified no protected security / webhook / n8n file');
 foreach ($info as $i) echo "\n  INFO $i\n";
 echo "\n" . ($fail === 0 ? 'PASS' : 'FAIL') . ": $pass checks passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

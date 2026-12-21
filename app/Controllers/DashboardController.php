@@ -18,7 +18,7 @@ class DashboardController
              . ($list === null ? '' : " WHERE ch.id IN ($list)") . '
              GROUP BY ch.id ORDER BY ch.channel_name')->fetchAll();
 
-        view('dashboard/index', ['title' => 'Dashboard', 'active' => 'dashboard', 'stats' => $stats, 'perChannel' => $perChannel, 'perAgent' => $m['perAgent']]);
+        view('dashboard/index', ['title' => 'Dashboard', 'active' => 'dashboard', 'stats' => $stats, 'perChannel' => $perChannel, 'perAgent' => $m['perAgent'], 'pwPending' => self::passwordsPending()]);
     }
 
     /** Super Admin only: return N8N_WEBHOOK_SECRET on request (never part of the page HTML). POST + CSRF, rate-limited, no-store, audited without the value. */
@@ -32,5 +32,16 @@ class DashboardController
         header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0'); header('Pragma: no-cache');
         \App\Services\AuditService::log('n8n.secret_reveal', 'settings', null, 'Super Admin revealed or copied the n8n webhook secret');
         json_out(['ok' => true, 'secret' => $s]);
+    }
+
+    /** Active accounts (below the viewer's role) that still have to choose their own password; null when the viewer may not manage users. */
+    private static function passwordsPending(): ?int
+    {
+        if (!can('users.manage')) return null;
+        $roles = \App\Models\Permissions::MANAGES[auth_user()['role']] ?? [];
+        if (!$roles) return 0;
+        $st = db()->prepare("SELECT COUNT(*) FROM users u JOIN roles r ON r.id=u.role_id WHERE u.must_change_password=1 AND u.status='active' AND u.id<>? AND r.name IN (" . implode(',', array_fill(0, count($roles), '?')) . ')');
+        $st->execute(array_merge([auth_user()['id']], array_values($roles)));
+        return (int)$st->fetchColumn();
     }
 }

@@ -16,7 +16,7 @@ class AgentController
 
     public function index(): void
     {
-        $tabs = ['agents', 'teams'] + (can('permissions.manage') ? [2 => 'roles'] : []);
+        $tabs = ['agents', 'teams'] + (can('permissions.manage') ? [2 => 'roles'] : []) + (can('users.manage') ? [3 => 'passwords'] : []);
         $tab = in_array(input('tab'), $tabs, true) ? input('tab') : 'agents';
 
         $agents = db()->query(
@@ -38,7 +38,105 @@ class AgentController
             'title' => 'Agents & Teams', 'active' => 'agents', 'agents' => $agents, 'teams' => $teams,
             'channels' => Channel::all(), 'tab' => $tab, 'assignable' => Permissions::MANAGES[auth_user()['role']] ?? [],
             'matrix' => Permissions::matrix(),
+            'pwRows' => $tab === 'passwords' ? $this->passwordRows() : [], 'pwReady' => $this->resetColumnsExist(),
         ]);
+    }
+
+    // ---- passwords (admin-initiated reset, status table) ----------------------------------------------------
+    /** True once migration 038 (password_reset_at / password_reset_by) is applied. Reset is refused and the status table degrades gracefully without it. */
+    private function resetColumnsExist(): bool
+    {
+        static $ok = null;
+        if ($ok === null) {
+            $n = (int)db()->query("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='users' AND COLUMN_NAME IN ('password_reset_at','password_reset_by')")->fetchColumn();
+            $ok = $n === 2;
+        }
+        return $ok;
+    }
+
+    /**
+     * One row per account the signed-in admin may see (Super Admin: everyone; Admin: roles they may manage + themselves). Flags and timestamps only —
+     * the password hash is never selected. first_login: 'pending' = never chose their own password; 'completed' otherwise.
+     * reset_required = an administrator reset the password and the user has not chosen a new one yet.
+     */
+    private function passwordRows(): array
+    {
+        $me = auth_user();
+        $ready = $this->resetColumnsExist();
+        $rows = db()->query(
+            "SELECT u.id,u.name,u.email,r.name AS role,u.status,u.must_change_password,u.password_changed_at,u.last_login AS last_login_at,"
+            . ($ready ? "u.password_reset_at,u.password_reset_by,rb.name AS reset_by_name" : "NULL AS password_reset_at,NULL AS password_reset_by,NULL AS reset_by_name")
+            . " FROM users u JOIN roles r ON r.id=u.role_id " . ($ready ? "LEFT JOIN users rb ON rb.id=u.password_reset_by " : '')
+            . "ORDER BY FIELD(r.name,'super_admin','admin','manager','agent'), u.name")->fetchAll();
+        $out = [];
+        foreach ($rows as $u) {
+            $isMe = (int)$u['id'] === (int)$me['id'];
+            if (!$isMe && !Permissions::canManageRole($me['role'], $u['role'])) continue;
+            $must = (int)$u['must_change_password'] === 1;
+            $out[] = [
+                'id' => (int)$u['id'], 'name' => $u['name'], 'email' => $u['email'], 'role' => $u['role'], 'status' => $u['status'],
+                'password_changed_at' => $u['password_changed_at'], 'last_login_at' => $u['last_login_at'],
+                'first_login' => ($u['password_changed_at'] === null && $must) ? 'pending' : 'completed',
+                'reset_required' => $must && $u['password_reset_at'] !== null,
+                'reset_at' => $u['password_reset_at'], 'reset_by' => $u['reset_by_name'],
+                'changed_fmt' => $u['password_changed_at'] ? fmt_datetime($u['password_changed_at']) : null,
+                'login_fmt' => $u['last_login_at'] ? fmt_datetime($u['last_login_at']) : null,
+                'reset_fmt' => $u['password_reset_at'] ? fmt_datetime($u['password_reset_at']) : null,
+                'can_reset' => $ready && !$isMe && !$this->isProtectedAccount($u) && Permissions::canManageRole($me['role'], $u['role']),
+            ];
+        }
+        return $out;
+    }
+
+    /** GET /agents/password-status — polled by the Passwords tab. Flags and timestamps only: never a password or a hash. */
+    public function passwordStatus(): void
+    {
+        json_out(['ok' => true, 'ready' => $this->resetColumnsExist(), 'items' => $this->passwordRows()]);
+    }
+
+    /** Cryptographically random temporary password: 16 characters, unambiguous alphabet, always contains letters and digits, passes password_problem(). */
+    private function generateTempPassword(string $email): string
+    {
+        $letters = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'; $digits = '23456789'; $all = $letters . $digits;
+        for ($try = 0; $try < 20; $try++) {
+            $c = [$letters[random_int(0, strlen($letters) - 1)], $digits[random_int(0, strlen($digits) - 1)]];
+            while (count($c) < 16) $c[] = $all[random_int(0, strlen($all) - 1)];
+            for ($i = count($c) - 1; $i > 0; $i--) { $j = random_int(0, $i); [$c[$i], $c[$j]] = [$c[$j], $c[$i]]; }   // Fisher-Yates with a CSPRNG
+            $pw = implode('', $c);
+            if (password_problem($pw, $email) === null) return $pw;
+        }
+        throw new \RuntimeException('Could not generate a temporary password.');
+    }
+
+    /**
+     * POST /agents/reset-password — an administrator resets another account's password.
+     * The temporary password is generated here, only its hash is stored, and it is shown ONCE in this response (no redirect, no flash, no session,
+     * no log, no audit text). The account must choose a new password at its next sign-in, its open sessions end, and the reset is recorded.
+     */
+    public function resetPassword(): void
+    {
+        $me = auth_user();
+        $fail = function (string $msg): never { flash('danger', $msg); redirect('/agents?tab=passwords'); };
+        if (!rate_limit('pw-reset:' . $me['id'], 10, 60, $retry)) too_many_requests($retry);
+        if (!$this->resetColumnsExist()) $fail('Password reset needs database migration 038, which has not been applied yet.');
+        $id = (int)input('id');
+        $st = db()->prepare('SELECT u.id,u.name,u.email,r.name AS role FROM users u JOIN roles r ON r.id=u.role_id WHERE u.id=?');
+        $st->execute([$id]);
+        $t = $st->fetch();
+        if (!$t) $fail('User not found.');
+        if ($id === (int)$me['id']) $fail('Use Settings → Change password for your own account.');
+        if ($this->isProtectedAccount($t)) $fail('This Super Admin account is protected and its password cannot be reset here.');
+        if (!Permissions::canManageRole($me['role'], $t['role'])) abort(403);
+
+        $temp = $this->generateTempPassword($t['email']);
+        db_transaction(function () use ($temp, $id, $me, $t) {
+            db()->prepare("UPDATE users SET password=?, must_change_password=1, password_reset_at=?, password_reset_by=?, presence='offline' WHERE id=?")
+                ->execute([password_hash($temp, PASSWORD_DEFAULT), date('Y-m-d H:i:s'), $me['id'], $id]);
+            db()->prepare('DELETE FROM login_attempts WHERE email=?')->execute([$t['email']]);
+        });
+        AuditService::log('password.reset', 'user', $id, "by user #{$me['id']} for {$t['email']}");   // never the password
+        foreach (['Cache-Control: no-store, no-cache, must-revalidate, max-age=0', 'Pragma: no-cache', 'Expires: 0', 'Referrer-Policy: no-referrer', 'X-Robots-Tag: noindex'] as $h) header($h);
+        view('agents/password_reset', ['title' => 'Temporary password', 'active' => 'agents', 'target' => $t, 'temp' => $temp]);
     }
 
     // ---- users ---------------------------------------------------------------
@@ -93,12 +191,15 @@ class AgentController
         }
 
         $pass = (string)input('password');
+        // Agent passwords are never typed in the Edit form: use Passwords → Reset password (random, shown once, forced change).
+        if (!$self && $pass !== '' && $target['role'] === 'agent') { flash('danger', 'Agent passwords cannot be typed here. Use Agents & Teams → Passwords → Reset password.'); redirect('/agents'); }
         if (!$self && $pass !== '' && ($err = password_problem($pass, $d['email']))) { flash('danger', $err); redirect('/agents'); }
         try {
             db_transaction(function () use ($d, $id, $self, $pass) {
                 db()->prepare('UPDATE users SET name=?,email=?,role_id=(SELECT id FROM roles WHERE name=?),status=? WHERE id=?')->execute([$d['name'], $d['email'], $d['role'], $d['status'], $id]);
                 if (!$self && $pass !== '') {
                     db()->prepare('UPDATE users SET password=?, must_change_password=1 WHERE id=?')->execute([password_hash($pass, PASSWORD_DEFAULT), $id]);
+                    if ($this->resetColumnsExist()) db()->prepare('UPDATE users SET password_reset_at=?, password_reset_by=? WHERE id=?')->execute([date('Y-m-d H:i:s'), auth_user()['id'], $id]);
                 }
                 if ($d['status'] !== 'active') db()->prepare("UPDATE users SET presence='offline' WHERE id=?")->execute([$id]);
                 $this->syncChannels($id, $d['role']);

@@ -19,10 +19,21 @@ class AuthMiddleware
         $_SESSION['last_activity'] = $now;
 
         // Re-check the account on every request so deactivation, demotion and role changes apply immediately.
-        $st = db()->prepare('SELECT u.status, r.name AS role, u.name, u.must_change_password FROM users u JOIN roles r ON r.id=u.role_id WHERE u.id=?');
-        $st->execute([$_SESSION['user_id']]);
+        try {
+            $st = db()->prepare('SELECT u.status, r.name AS role, u.name, u.must_change_password, u.password_reset_at FROM users u JOIN roles r ON r.id=u.role_id WHERE u.id=?');
+            $st->execute([$_SESSION['user_id']]);
+        } catch (\PDOException $e) {
+            // Migration 038 (password_reset_at) not applied yet: behave exactly as before.
+            $st = db()->prepare('SELECT u.status, r.name AS role, u.name, u.must_change_password, NULL AS password_reset_at FROM users u JOIN roles r ON r.id=u.role_id WHERE u.id=?');
+            $st->execute([$_SESSION['user_id']]);
+        }
         $u = $st->fetch();
         if (!$u || $u['status'] !== 'active') $this->kill('Your account is deactivated.');
+        // An administrator reset this account's password after this session was created: the old session must not outlive the reset.
+        // (>= : a sign-in in the same second as the reset is also ended; the user simply signs in again with the new temporary password.)
+        if ($u['password_reset_at'] !== null && ($ts = strtotime((string)$u['password_reset_at'])) !== false && $ts >= (int)($_SESSION['login_at'] ?? 0)) {
+            $this->kill('Your password was reset by an administrator. Please sign in again.');
+        }
         $_SESSION['role'] = $u['role'];
         $_SESSION['name'] = $u['name'];
 

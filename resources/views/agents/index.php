@@ -17,7 +17,34 @@ $roleBadge = ['super_admin' => 'warning', 'admin' => 'primary', 'manager' => 'pr
     <li class="nav-item"><a class="nav-link <?= $tab === 'agents' ? 'active' : '' ?>" href="<?= url('/agents') ?>">Users <span class="badge text-bg-secondary"><?= count($agents) ?></span></a></li>
     <li class="nav-item"><a class="nav-link <?= $tab === 'teams' ? 'active' : '' ?>" href="<?= url('/agents?tab=teams') ?>">Teams <span class="badge text-bg-secondary"><?= count($teams) ?></span></a></li>
     <?php if (can('permissions.manage')): ?><li class="nav-item"><a class="nav-link <?= $tab === 'roles' ? 'active' : '' ?>" href="<?= url('/agents?tab=roles') ?>">Roles &amp; permissions</a></li><?php endif; ?>
+    <?php if (can('users.manage')): ?><li class="nav-item"><a class="nav-link <?= $tab === 'passwords' ? 'active' : '' ?>" href="<?= url('/agents?tab=passwords') ?>"><i class="fa-solid fa-key"></i> Passwords</a></li><?php endif; ?>
   </ul>
+
+<?php if ($tab === 'passwords' && can('users.manage')): ?>
+  <?php if (empty($pwReady)): ?><div class="alert alert-warning small"><i class="fa-solid fa-triangle-exclamation"></i> Password reset is not available yet: database migration <b>038</b> has not been applied. The table below still shows each account's password status.</div><?php endif; ?>
+  <div class="card"><div class="table-responsive">
+  <table class="table table-hover align-middle mb-0" id="pwTable" data-url="<?= url('/agents/password-status') ?>" data-reset-url="<?= url('/agents/reset-password') ?>" data-csrf="<?= e(csrf_token()) ?>">
+    <thead><tr><th>User</th><th>Account</th><th>Password last changed</th><th>First-login change</th><th>Reset required</th><th class="hide-xs">Last sign-in</th><th></th></tr></thead>
+    <tbody id="pwBody">
+    <?php foreach ($pwRows as $p): ?>
+      <tr data-id="<?= (int)$p['id'] ?>">
+        <td><div class="fw-semibold"><?= e($p['name']) ?></div><div class="small text-muted"><?= e($p['email']) ?> · <?= e(ucwords(str_replace('_', ' ', $p['role']))) ?></div></td>
+        <td><span class="badge text-bg-<?= $p['status'] === 'active' ? 'success' : 'secondary' ?>"><?= $p['status'] === 'active' ? 'Active' : 'Deactivated' ?></span></td>
+        <td class="small"><?= $p['password_changed_at'] ? e($p['changed_fmt']) : '<span class="text-muted">Never</span>' ?></td>
+        <td><?= $p['first_login'] === 'pending' ? '<span class="badge text-bg-warning">Pending</span>' : '<span class="badge text-bg-success">Completed</span>' ?></td>
+        <td><?php if ($p['reset_required']): ?><span class="badge text-bg-danger">Yes</span><div class="small text-muted">reset <?= e($p['reset_fmt']) ?><?= $p['reset_by'] ? ' by ' . e($p['reset_by']) : '' ?></div><?php else: ?><span class="text-muted small">No</span><?php endif; ?></td>
+        <td class="small hide-xs"><?= $p['last_login_at'] ? e($p['login_fmt']) : '<span class="text-muted">Never</span>' ?></td>
+        <td class="text-end"><?php if ($p['can_reset']): ?>
+          <form method="post" action="<?= url('/agents/reset-password') ?>" class="d-inline" data-confirm-title="Reset password?" data-confirm-ok="Reset password" data-confirm="Reset the password for <?= e($p['name']) ?>? Their current password stops working immediately and any open session is signed out.">
+            <?= csrf_field() ?><input type="hidden" name="id" value="<?= (int)$p['id'] ?>">
+            <button class="btn btn-sm btn-outline-danger"><i class="fa-solid fa-key"></i> Reset password</button></form>
+        <?php endif; ?></td>
+      </tr>
+    <?php endforeach; if (!$pwRows): ?><tr><td colspan="7"><?= empty_state('key', 'No accounts', 'There are no accounts you can manage.') ?></td></tr><?php endif; ?>
+    </tbody>
+  </table></div></div>
+  <div class="form-text mt-2">A reset creates a random temporary password that is shown <b>once</b> and never stored in readable form. The user must choose their own password at the next sign-in. Status refreshes automatically.</div>
+<?php endif; ?>
 
 <?php if ($tab === 'agents'): ?>
   <div class="card"><div class="table-responsive">
@@ -175,7 +202,9 @@ $roleBadge = ['super_admin' => 'warning', 'admin' => 'primary', 'manager' => 'pr
     const b = ev.relatedTarget, edit = b.dataset.mode === 'edit', self = b.dataset.self === '1';
     f.reset(); f.action = '<?= url('/agents') ?>' + (edit ? '/update' : '');
     f.password.required = !edit;
-    document.getElementById('pwWrap').classList.toggle('d-none', self);
+    const agentEdit = edit && JSON.parse(b.dataset.agent).role === 'agent';   // agent passwords are only ever reset from the Passwords tab
+    document.getElementById('pwWrap').classList.toggle('d-none', self || agentEdit);
+    f.password.disabled = self || agentEdit;
     document.getElementById('pwHelp').textContent = edit ? 'Leave blank to keep the current password. A new one must be changed at next sign-in.'
       : 'Temporary password (min 10 characters, letters + numbers). The user must change it at first sign-in.';
     f.role.disabled = self; f.status.disabled = self;
@@ -199,4 +228,32 @@ $roleBadge = ['super_admin' => 'warning', 'admin' => 'primary', 'manager' => 'pr
   });
 })();
 </script>
+<?php if ($tab === 'passwords' && can('users.manage')): ?>
+<script>
+// Live status: the existing polling transport (App.realtime) refreshes the table; flags and timestamps only, never a password.
+(() => {
+  const body = document.getElementById('pwBody'), tbl = document.getElementById('pwTable');
+  if (!body || !window.App) return;
+  const esc = App.esc, badge = (c, t) => '<span class="badge text-bg-' + c + '">' + t + '</span>';
+  const row = p => '<tr data-id="' + p.id + '"><td><div class="fw-semibold">' + esc(p.name) + '</div><div class="small text-muted">' + esc(p.email) + ' · ' + esc(p.role.replace('_', ' ')) + '</div></td>'
+    + '<td>' + badge(p.status === 'active' ? 'success' : 'secondary', p.status === 'active' ? 'Active' : 'Deactivated') + '</td>'
+    + '<td class="small">' + (p.changed_fmt ? esc(p.changed_fmt) : '<span class="text-muted">Never</span>') + '</td>'
+    + '<td>' + (p.first_login === 'pending' ? badge('warning', 'Pending') : badge('success', 'Completed')) + '</td>'
+    + '<td>' + (p.reset_required ? badge('danger', 'Yes') + '<div class="small text-muted">reset ' + esc(p.reset_fmt || '') + (p.reset_by ? ' by ' + esc(p.reset_by) : '') + '</div>' : '<span class="text-muted small">No</span>') + '</td>'
+    + '<td class="small hide-xs">' + (p.login_fmt ? esc(p.login_fmt) : '<span class="text-muted">Never</span>') + '</td>'
+    + '<td class="text-end">' + (p.can_reset ? '<form method="post" action="' + esc(tbl.dataset.resetUrl) + '" class="d-inline" data-confirm-title="Reset password?" data-confirm-ok="Reset password" data-confirm="'
+      + esc('Reset the password for ' + p.name + '? Their current password stops working immediately and any open session is signed out.') + '">'
+      + '<input type="hidden" name="_csrf" value="' + esc(tbl.dataset.csrf) + '"><input type="hidden" name="id" value="' + p.id + '">'
+      + '<button class="btn btn-sm btn-outline-danger"><i class="fa-solid fa-key"></i> Reset password</button></form>' : '') + '</td></tr>';
+  App.realtime.watch('password-status', {
+    interval: 30000,
+    fetch: () => App.api(tbl.dataset.url, { quiet: true }),
+    onData: r => {
+      if (!r || !r.ok || document.querySelector('.modal.show')) return;   // never rebuild while a confirmation dialog is open
+      body.innerHTML = r.items.map(row).join('');
+    },
+  });
+})();
+</script>
+<?php endif; ?>
 <?php view('layout/footer'); ?>

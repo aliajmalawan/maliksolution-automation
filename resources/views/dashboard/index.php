@@ -14,7 +14,7 @@
         ['Failed to send (24h)', $stats['failed'], 'fa-triangle-exclamation', null, 'red', $stats['failed_total'] . ' failed in total'],
         ['Received today', $stats['in_today'], 'fa-inbox', null, 'green', null],
         ['Sent today', $stats['out_today'], 'fa-arrow-up-from-bracket', null, 'navy', null],
-  ]; ?>
+  ]; if ($pwPending !== null && $pwPending > 0) $cards[] = ['Must change password', $pwPending, 'fa-key', '/agents?tab=passwords', 'gold', 'accounts still on a temporary password']; ?>
   <div class="row g-3 mb-4">
     <?php foreach ($cards as [$label, $val, $icon, $href, $tone, $note]): ?>
       <div class="col-6 col-md-4 col-xl-2"><?= $href ? '<a class="stat-link" href="' . url($href) . '">' : '<div class="stat-link">' ?>

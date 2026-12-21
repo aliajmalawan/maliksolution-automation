@@ -98,6 +98,8 @@ $R->exec("UPDATE csr_knowledge SET topic='billing' WHERE 1=0");
 $R->exec("INSERT INTO handover_events (conversation_id,reason_code,status,open_key,handover_at) VALUES (1,'other','open',1,NOW())");
 $R->exec("INSERT INTO whatsapp_channels (channel_name,phone_number_id,is_active,automation_mode) VALUES ('mig-ra','mig-ra-1',1,'rules_ai')");
 t($R->query("SELECT status FROM ai_agents WHERE slug='nora-ai-csr'")->fetchColumn() === 'active', '036 creates Nora AI as an active employee');
+$e038 = $sqlFile($R, '038_password_reset_tracking_down.sql');
+t($e038 === null && (int)$R->query("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='users' AND COLUMN_NAME IN ('password_reset_at','password_reset_by')")->fetchColumn() === 0 && (int)$R->query("SELECT COUNT(*) FROM users")->fetchColumn() >= 0 && (int)$R->query("SELECT COUNT(*) FROM migrations WHERE name='038_password_reset_tracking.php'")->fetchColumn() === 0, '038 rolls back first: only the two reset-tracking columns go, no password or account is touched');
 $e037 = $sqlFile($R, '037_handover_phase1_down.sql');
 t($e037 === null && !$has($R, 'handover_notifications') && $has($R, 'handover_events') && (int)$R->query("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='handover_events' AND COLUMN_NAME IN ('priority','sla_due_at','acknowledged_at')")->fetchColumn() === 0 && (int)$R->query("SELECT COUNT(*) FROM migrations WHERE name='037_handover_phase1.php'")->fetchColumn() === 0, '037 rolls back first: only the notification records and the priority / answer-time columns go (handovers stay)');
 $e036 = $sqlFile($R, '036_nora_ai_agent_down.sql');

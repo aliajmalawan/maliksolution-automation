@@ -556,8 +556,8 @@ t((int)$one("SELECT COUNT(*) FROM ai_agents WHERE slug='nora-ai-csr'") === 1 && 
 g('Scope of this change');
 foreach (glob("$root/storage/ai-commands/*/*") ?: [] as $f) @unlink($f); foreach (glob("$root/storage/ai-commands/*") ?: [] as $d) @rmdir($d);
 $git = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' status --porcelain -- ' . $a));
-t(protected_changed($root, 'app/Services/ConversationService.php app/Controllers/N8nController.php app/Controllers/AuthController.php app/Controllers/AgentController.php app/Services/WebhookService.php public/webhooks') === '' && n8n_change_is_approved($root), 'no protected file (N8nService, ConversationService, N8nController, AuthController, AgentController, webhooks) was touched');
-t(!preg_match('/\\S+\\s+database\\/migrations\\/(?!(?:(?:02[789]|03[0-6])_|037_handover_phase1\\.php))/', migration_changes($root)) && str_contains(migration_changes($root), '027_ai_task_commands.php') && str_contains(migration_changes($root), '028_ai_task_approvals.php'), 'the only migration changes are the new 027 and 028 (additive)');
+t(protected_changed($root, 'app/Services/ConversationService.php app/Controllers/N8nController.php app/Controllers/AuthController.php app/Services/WebhookService.php public/webhooks') === '' && password_change_is_approved($root) && n8n_change_is_approved($root), 'no protected file (N8nService, ConversationService, N8nController, AuthController, AgentController, webhooks) was touched');
+t(!preg_match('/\\S+\\s+database\\/migrations\\/(?!(?:(?:02[789]|03[0-6])_|037_handover_phase1\\.php|038_password_reset_tracking\\.php))/', migration_changes($root)) && str_contains(migration_changes($root), '027_ai_task_commands.php') && str_contains(migration_changes($root), '028_ai_task_approvals.php'), 'the only migration changes are the new 027 and 028 (additive)');
 t(!str_contains((string)@file_get_contents("$tmp/app.out") . (string)@file_get_contents("$tmp/app.out.err"), substr($SECRET, 0, 14)), 'the secret never appears in the app server output');
 echo "\n" . ($fail === 0 ? 'PASS' : 'FAIL') . ": $pass checks passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

@@ -46,6 +46,8 @@ return [
     ['POST', '/agents/update', [AgentController::class, 'update'],     $perm('users.manage')],
     ['POST', '/agents/toggle', [AgentController::class, 'toggle'],     $perm('users.manage')],
     ['POST', '/agents/delete', [AgentController::class, 'delete'],     $perm('users.manage')],
+    ['GET',  '/agents/password-status', [AgentController::class, 'passwordStatus'], $perm('users.manage')],
+    ['POST', '/agents/reset-password', [AgentController::class, 'resetPassword'], $perm('users.manage')],
     ['POST', '/teams',         [AgentController::class, 'teamStore'],  $perm('teams.manage')],
     ['POST', '/teams/update',  [AgentController::class, 'teamUpdate'], $perm('teams.manage')],
     ['POST', '/teams/delete',  [AgentController::class, 'teamDelete'], $perm('teams.manage')],
