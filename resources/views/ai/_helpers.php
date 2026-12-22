@@ -95,7 +95,7 @@ if (!function_exists('ai_status_meta')) {
         $planned = $a['status'] === 'planned'; $href = url('/ai-employees/view?id=' . (int)$a['id']);
         $resp = ai_resp($a['responsibilities']); $show = array_slice($resp, 0, 3);
         ob_start(); ?>
-        <article class="ai-agent state-<?= e($a['state']) ?>" style="--c:<?= e($a['color']) ?>" data-agent-card data-state="<?= e($a['state']) ?>" data-dept="<?= e((string)$a['department']) ?>"
+        <article class="ai-agent state-<?= e($a['state']) ?>" style="--c:<?= e($a['color']) ?>" data-agent-card data-state="<?= e($a['state']) ?>" data-ops-state="<?= e($a['ops']['state']) ?>" data-ops-enabled="<?= !empty($a['ops']['enabled']) ? '1' : '0' ?>" data-ops-connected="<?= !empty($a['ops']['connected']) ? '1' : '0' ?>" data-dept="<?= e((string)$a['department']) ?>"
           data-search="<?= e(mb_strtolower($a['name'] . ' ' . $a['role'] . ' ' . $a['department'] . ' ' . $a['model'] . ' ' . $a['slug'] . ' ' . $a['responsibilities'])) ?>">
           <header class="ai-agent-head">
             <a href="<?= $href ?>" class="ai-ava-wrap" aria-label="Open <?= e($a['name']) ?>"><?= ai_avatar($a, 'lg') ?><span class="ai-dot tone-<?= $stTone ?>"></span></a>

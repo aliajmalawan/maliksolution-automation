@@ -1057,6 +1057,9 @@ td .wa-icon-btn { width:28px; height:28px; vertical-align:middle; }
 .ai-ops-strip { display:flex; flex-wrap:wrap; align-items:center; gap:.45rem; margin:0 0 1rem; padding:.6rem .8rem; background:#fff; border:1px solid #E7ECF3; border-radius:12px; }
 .ai-ops-title { font-weight:700; font-size:.78rem; color:var(--navy); margin-right:.3rem; text-transform:uppercase; letter-spacing:.05em; }
 .ai-ops-chip { font-size:.8rem; border-radius:999px; padding:.15rem .65rem; background:#F1F5F9; color:#334155; }
+.ai-ops-chip { border:1px solid transparent; font-family:inherit; line-height:1.4; cursor:pointer; transition:box-shadow .15s, transform .15s; }
+.ai-ops-chip:hover { box-shadow:0 0 0 2px rgba(15,23,42,.12); } .ai-ops-chip:focus-visible { outline:2px solid #0B1F3A; outline-offset:2px; }
+.ai-ops-chip.active { border-color:currentColor; box-shadow:0 0 0 2px rgba(15,23,42,.18); opacity:1; }
 .ai-ops-chip b { font-weight:800; }
 .ai-ops-chip.ops-available { background:#DCFCE7; color:#166534; } .ai-ops-chip.ops-connected { background:#E0F2FE; color:#075985; }
 .ai-ops-chip.ops-busy { background:#DBEAFE; color:#1E40AF; } .ai-ops-chip.ops-error { background:#FEE2E2; color:#991B1B; }

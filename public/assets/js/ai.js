@@ -79,17 +79,21 @@
   }
 
   // ---------- AI employee search + filters (kept across live refreshes) ----------
-  const af = JSON.parse(sessionStorage.getItem('aiAgentFilter') || '{"q":"","dept":"","state":""}');
+  const af = JSON.parse(sessionStorage.getItem('aiAgentFilter') || '{"q":"","dept":"","state":"","ops":""}');
   function applyAgentFilter(restore) {
     const q = document.getElementById('aiAgentQ'), dept = document.getElementById('aiAgentDept');
     if (!q) return;
     if (restore) { q.value = af.q; dept.value = af.dept; }
     const words = af.q.toLowerCase().split(/\s+/).filter(Boolean);
-    const on = af.q || af.dept || af.state;
+    af.ops = af.ops || '';
+    const on = af.q || af.dept || af.state || af.ops;
+    document.querySelectorAll('[data-ops-filter]').forEach(c => { const a = c.dataset.opsFilter === af.ops; c.classList.toggle('active', a); c.setAttribute('aria-pressed', a ? 'true' : 'false'); });
     document.querySelectorAll('[data-agent-state]').forEach(c => { const a = c.dataset.agentState === af.state; c.classList.toggle('active', a); c.setAttribute('aria-pressed', a ? 'true' : 'false'); });
     let shown = 0;
     document.querySelectorAll('[data-agent-card]').forEach(card => {
-      const ok = (!af.state || card.dataset.state === af.state) && (!af.dept || card.dataset.dept === af.dept) && words.every(w => card.dataset.search.includes(w));
+      const d = card.dataset;
+      const opsOk = !af.ops || (af.ops === 'enabled' ? d.opsEnabled === '1' : af.ops === 'connected' ? d.opsConnected === '1' : d.opsState === af.ops);
+      const ok = opsOk && (!af.state || card.dataset.state === af.state) && (!af.dept || card.dataset.dept === af.dept) && words.every(w => card.dataset.search.includes(w));
       card.hidden = !ok; if (ok) shown++;
     });
     document.querySelectorAll('.ai-agent-add').forEach(b => { b.hidden = !!on; });
@@ -101,8 +105,9 @@
   document.addEventListener('input', e => { if (e.target.id === 'aiAgentQ') { af.q = e.target.value.trim(); saveAgentFilter(); } });
   document.addEventListener('change', e => { if (e.target.id === 'aiAgentDept') { af.dept = e.target.value; saveAgentFilter(); } });
   document.addEventListener('click', e => {
-    const c = e.target.closest('[data-agent-state]'); if (c) { af.state = c.dataset.agentState; saveAgentFilter(); return; }
-    if (e.target.closest('[data-agent-clear]')) { af.q = ''; af.dept = ''; af.state = ''; sessionStorage.removeItem('aiAgentFilter'); applyAgentFilter(true); }
+    const o = e.target.closest('[data-ops-filter]'); if (o) { af.ops = af.ops === o.dataset.opsFilter ? '' : o.dataset.opsFilter; saveAgentFilter(); const t = document.getElementById('aiAgentQ'); if (t && af.ops) t.closest('.ai-agent-filter').scrollIntoView({ block: 'nearest', behavior: 'smooth' }); return; }
+    const c = e.target.closest('[data-agent-state]'); if (c) { af.state = c.dataset.agentState; if (!af.state) af.ops = ''; saveAgentFilter(); return; }
+    if (e.target.closest('[data-agent-clear]')) { af.q = ''; af.dept = ''; af.state = ''; af.ops = ''; sessionStorage.removeItem('aiAgentFilter'); applyAgentFilter(true); }
   });
   applyAgentFilter(true);
 

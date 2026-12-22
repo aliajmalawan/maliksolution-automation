@@ -28,9 +28,9 @@ $cols = [
 <div class="ai-ops-strip" role="group" aria-label="Agent availability" id="aiOpsStrip">
   <span class="ai-ops-title">Agent availability</span>
   <?php foreach ([['enabled', 'Enabled', 'switched on'], ['connected', 'Connected', 'link confirmed'], ['available', 'Available', 'free to take work'], ['busy', 'Busy', 'running / awaiting approval'], ['offline', 'Offline', 'no link'], ['error', 'Error', 'misconfigured or last task failed'], ['disabled', 'Disabled', 'planned or paused']] as [$k, $l, $h]): ?>
-    <span class="ai-ops-chip ops-<?= $k ?><?= $O[$k] ? '' : ' is-zero' ?>" data-ops-count="<?= $k ?>" title="<?= e($h) ?>"><b><?= (int)$O[$k] ?></b> <?= e($l) ?></span>
+    <button type="button" class="ai-ops-chip ops-<?= $k ?><?= $O[$k] ? '' : ' is-zero' ?>" data-ops-count="<?= $k ?>" data-ops-filter="<?= $k ?>" aria-pressed="false" title="<?= e($h) ?> — click to show only these agents"><b><?= (int)$O[$k] ?></b> <?= e($l) ?></button>
   <?php endforeach; ?>
-  <small class="ai-ops-note">“Connected” needs proof: a report from the agent within 24 h, or (built-in agents) a configured integration. Switched on is not the same as connected.</small>
+  <small class="ai-ops-note">“Connected” needs proof: a report from the agent within 24 h, or (built-in agents) a configured integration. Switched on is not the same as connected. Click a status to list only those agents; click it again to show everyone.</small>
 </div>
 
 <!-- departments -->
