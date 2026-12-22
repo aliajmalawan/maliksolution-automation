@@ -1,0 +1,31 @@
+{
+  "_note": "Copied unchanged from the Master workflow export (Downloads, 22 Dec 2026 13:42). Code of the two Code nodes + the Crypto node settings. Contains no credentials or secrets.",
+  "source_nodes": 245,
+  "validate": {
+    "name": "Nora · Task · Validate Event",
+    "type": "n8n-nodes-base.code",
+    "parameters": {
+      "mode": "runOnceForEachItem",
+      "jsCode": "// Validates the Command Center event (contract_version 1). Nothing here contacts any system.\nconst ALLOWED_REPORT_HOST = 'inbox.maliksolution.com';   // the secret is only ever sent to this host; change it if the Inbox domain changes\nconst NORA_SLUG = 'nora-ai-csr', NORA_DEPARTMENT = 'Customer Support';\nconst h = $input.item.json.headers || {};\nconst b = $input.item.json.body || {};\nconst bad = (reason) => ({ json: { ok: false, reason } });\nif (b.contract_version !== 1) return bad('unsupported contract_version');\nif (!['ai.task.created', 'ai.task.decision'].includes(b.event_type)) return bad('unsupported event_type');\nconst eventId = String(h['x-awan-event-id'] || b.event_id || '');\nif (!/^[A-Za-z0-9._:-]{8,100}$/.test(eventId)) return bad('missing or invalid event id');\nif (b.event_id && String(b.event_id) !== eventId) return bad('event id mismatch');\nconst t = b.task || {};\nif (!/^[A-Za-z0-9._:-]{1,100}$/.test(String(t.external_id || ''))) return bad('missing or invalid task.external_id');\nconst out = { ok: true, event_id: eventId, event_type: b.event_type, external_id: String(t.external_id),\n  agent_slug: b.agent && b.agent.slug ? String(b.agent.slug) : null, agent_department: b.agent && b.agent.department ? String(b.agent.department) : null,\n  nora: !!(b.agent && b.agent.slug === NORA_SLUG && (b.agent.department === NORA_DEPARTMENT || (b.event_type === 'ai.task.decision' && b.agent.department === undefined))),\n  decision: b.decision || null, title: String(t.title || ''), instruction: String(t.instruction || ''), run: t.run || 1 };\nif (b.event_type === 'ai.task.created') {\n  // Exact text match, no URL parser: https only, exact host, exact path. Credentials, ports, queries, fragments, encodings and whitespace all fail.\n  const reportUrl = b.report && b.report.url;\n  if (typeof reportUrl !== 'string' || !reportUrl) return bad('missing task report url');\n  if (reportUrl !== 'https://' + ALLOWED_REPORT_HOST + '/api/n8n/agent-task') return bad('report url is not the Inbox callback');\n  if (!out.instruction.trim()) return bad('empty instruction');\n  out.report_url = reportUrl;\n}\n// Only an explicit choice of nora-ai-csr is run here. Human Hira (hira-csr-agent), every other employee, a task without an employee and a candidate picked automatically\n// (routing.method other than 'selected') are refused BEFORE anything is accepted, registered or run.\nif (!out.nora) return bad('unsupported agent: this workflow only runs nora-ai-csr');\nif (b.event_type === 'ai.task.created' && !(b.routing && b.routing.method === 'selected')) return bad('unsupported routing: only an explicitly selected employee is run');\nif (b.event_type === 'ai.task.decision') {\n  if (!['approved', 'changes', 'rejected'].includes(b.decision)) return bad('unsupported decision');\n  out.report_url = 'https://' + ALLOWED_REPORT_HOST + '/api/n8n/agent-task';\n  out.note = String(b.note || '').slice(0, 500);\n}\n// Text covered by the HMAC (checked in Verify HMAC). The Inbox builds exactly the same text; the free text is last so fields cannot shift.\nout.sig_ts = String(h['x-awan-timestamp'] || '');\nout.sig = String(h['x-awan-task-signature'] || '');\nout.sign_input = ['v1', out.sig_ts, eventId, b.event_type, out.external_id, b.agent.slug, (b.routing && b.routing.method) || '', b.decision || '', out.report_url, b.event_type === 'ai.task.created' ? out.instruction : String(b.note || '')].join('\\n');\nreturn { json: out };"
+    },
+    "disabled": false
+  },
+  "compute": {
+    "name": "Nora · Task · Compute HMAC",
+    "type": "n8n-nodes-base.crypto",
+    "parameters": {
+      "action": "hmac",
+      "value": "={{ $json.sign_input || 'invalid' }}",
+      "dataPropertyName": "hmac"
+    },
+    "disabled": true
+  },
+  "verify": {
+    "name": "Nora · Task · Verify HMAC",
+    "type": "n8n-nodes-base.code",
+    "parameters": {
+      "jsCode": "// Fail closed: no computed HMAC, a wrong one or an old timestamp refuses the request before anything is registered.\nconst ev = $('Nora · Task · Validate Event').first().json;\nconst bad = (reason) => [{ json: { ok: false, reason } }];\nif (ev.ok !== true) return [{ json: ev }];\nconst own = String($input.first().json.hmac || '');\nif (!/^[0-9a-f]{64}$/.test(own)) return bad('signature check is not configured');\nif (!/^[0-9]{10}$/.test(ev.sig_ts) || Math.abs(Date.now() / 1000 - Number(ev.sig_ts)) > 300) return bad('missing or expired timestamp');\nconst want = 'v1=' + own, got = ev.sig;\nlet diff = want.length ^ got.length;\nfor (let i = 0; i < want.length; i++) diff |= want.charCodeAt(i) ^ (got.charCodeAt(i) || 0);\nif (diff !== 0) return bad('invalid signature');\nconst { sig, sign_input, ...clean } = ev;\nreturn [{ json: clean }];"
+    },
+    "disabled": false
+  }
+}

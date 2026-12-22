@@ -39,7 +39,15 @@ class N8nController
     public function agentTask(): void
     {
         $in = $this->authenticatedJson('api/n8n/agent-task');
-        [$code, $body] = AiAgentService::handleApi($in);
+        $cb = \App\Services\AiTaskCallbackAuth::gate($in, $_SERVER);   // extra HMAC layer for nora-ai-csr task callbacks only (N8N_AI_TASKS_CALLBACK_HMAC, default off)
+        if ($cb['respond'] !== null) {
+            [$rc, $rb] = $cb['respond'];
+            ApiLogService::record('in', 'POST', 'api/n8n/agent-task', $rc, null, $rc >= 400 ? (string)($rb['error'] ?? '') : null);
+            json_out($rb, $rc);
+        }
+        try { [$code, $body] = AiAgentService::handleApi($in); }
+        catch (\Throwable $e) { \App\Services\AiTaskCallbackAuth::finish($cb['claim'], 500); throw $e; }
+        \App\Services\AiTaskCallbackAuth::finish($cb['claim'], $code);
         ApiLogService::record('in', 'POST', 'api/n8n/agent-task', $code, null, $code >= 400 ? (string)($body['error'] ?? '') : null);
         json_out($body, $code);
     }

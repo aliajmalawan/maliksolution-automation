@@ -47,11 +47,21 @@ if (!in_array($path, ['/hook', '/ai-callback', '/ai-tasks'], true)) { http_respo
 $raw = file_get_contents('php://input');
 $ts = $_SERVER['HTTP_X_AWAN_TIMESTAMP'] ?? ''; $sig = $_SERVER['HTTP_X_AWAN_SIGNATURE'] ?? '';
 $valid = $secret !== '' && hash_equals($secret, $sig);
+// AI-task webhook: the HMAC the n8n "Verify HMAC" node enforces (same fields, same order), checked here with the dedicated key. Never logs the key.
+$hmacOk = null; $hmacWhy = null; $hsig = $_SERVER['HTTP_X_AWAN_TASK_SIGNATURE'] ?? '';
+if ($path === '/ai-tasks') {
+    require_once __DIR__ . '/../app/Services/AiTaskSignature.php';
+    $b = json_decode($raw, true) ?: [];
+    $f = \App\Services\AiTaskSignature::fieldsFromBody($b, (string)($_SERVER['HTTP_X_AWAN_EVENT_ID'] ?? ''), ($b['event_type'] ?? '') === 'ai.task.created' ? (string)($b['report']['url'] ?? '') : rtrim((string)getenv('APP_URL'), '/') . '/api/n8n/agent-task');
+    $hmacWhy = \App\Services\AiTaskSignature::verify((string)getenv('N8N_AI_TASKS_HMAC_KEY'), $ts, $hsig, $f);
+    $hmacOk = $hmacWhy === '';
+    if (getenv('MOCK_ENFORCE_HMAC') === '1' && !$hmacOk) { http_response_code(401); echo '{"message":"invalid signature"}'; file_put_contents($logF, json_encode(['valid' => $valid, 'hmac_ok' => false, 'hmac_why' => $hmacWhy, 'code' => 401, 'event_id' => $_SERVER['HTTP_X_AWAN_EVENT_ID'] ?? null, 'type' => $_SERVER['HTTP_X_AWAN_EVENT_TYPE'] ?? null, 'attempt' => (int)($_SERVER['HTTP_X_AWAN_ATTEMPT'] ?? 0), 'body' => $b]) . "\n", FILE_APPEND | LOCK_EX); exit; }
+}
 $code = 200;
 $fp = fopen($failF, 'c+'); flock($fp, LOCK_EX);
 $f = json_decode((string)stream_get_contents($fp), true);
 if ($f && $f['n'] > 0) { $code = $f['code']; $f['n']--; ftruncate($fp, 0); rewind($fp); fwrite($fp, json_encode($f)); }
 flock($fp, LOCK_UN); fclose($fp);
-file_put_contents($logF, json_encode(['valid' => $valid, 'code' => $code, 'event_id' => $_SERVER['HTTP_X_AWAN_EVENT_ID'] ?? null, 'type' => $_SERVER['HTTP_X_AWAN_EVENT_TYPE'] ?? null,
+file_put_contents($logF, json_encode(['valid' => $valid, 'hmac_ok' => $hmacOk, 'hmac_why' => $hmacWhy, 'ts' => $ts, 'task_sig' => $hsig, 'code' => $code, 'event_id' => $_SERVER['HTTP_X_AWAN_EVENT_ID'] ?? null, 'type' => $_SERVER['HTTP_X_AWAN_EVENT_TYPE'] ?? null,
     'attempt' => (int)($_SERVER['HTTP_X_AWAN_ATTEMPT'] ?? 0), 'body' => json_decode($raw, true)]) . "\n", FILE_APPEND | LOCK_EX);
 http_response_code($code); echo json_encode(['received' => true]);

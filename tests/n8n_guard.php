@@ -24,7 +24,54 @@ function release_base(string $root): string
 function protected_changed(string $root, string $paths): string
 {
     $g = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' ' . $a));
-    return trim($g('status --porcelain -- ' . $paths) . "\n" . $g('diff --name-only ' . release_base($root) . ' -- ' . $paths));
+    $out = trim($g('status --porcelain -- ' . $paths) . "\n" . $g('diff --name-only ' . release_base($root) . ' -- ' . $paths));
+    // N8nController: the owner approved ONE change (the callback-HMAC hook in agentTask, N8N_AI_TASKS_CALLBACK_HMAC). It is accepted only while it is exactly that.
+    if (str_contains($out, 'app/Controllers/N8nController.php') && n8n_controller_change_is_approved($root)) {
+        $out = trim(implode("\n", array_filter(preg_split('/\r?\n/', $out), fn($l) => !str_contains($l, 'app/Controllers/N8nController.php'))));
+    }
+    return $out;
+}
+
+/**
+ * The ONLY change N8nController.php may have against the release base: the callback-HMAC hook in agentTask() (N8N_AI_TASKS_CALLBACK_HMAC).
+ * Exactly this: right after the line `$in = $this->authenticatedJson('api/n8n/agent-task');` the single original line
+ * `[$code, $body] = AiAgentService::handleApi($in);` is replaced by the nine lines below, and nothing else in the file differs (compared line by line,
+ * whitespace at the ends ignored). Any other added/removed/moved line, or a second hunk, is refused.
+ */
+const N8N_CONTROLLER_ANCHOR = '$in = $this->authenticatedJson(\'api/n8n/agent-task\');';
+const N8N_CONTROLLER_REMOVED = '[$code, $body] = AiAgentService::handleApi($in);';
+const N8N_CONTROLLER_ADDED = [
+    '$cb = \App\Services\AiTaskCallbackAuth::gate($in, $_SERVER);   // extra HMAC layer for nora-ai-csr task callbacks only (N8N_AI_TASKS_CALLBACK_HMAC, default off)',
+    'if ($cb[\'respond\'] !== null) {',
+    '[$rc, $rb] = $cb[\'respond\'];',
+    'ApiLogService::record(\'in\', \'POST\', \'api/n8n/agent-task\', $rc, null, $rc >= 400 ? (string)($rb[\'error\'] ?? \'\') : null);',
+    'json_out($rb, $rc);',
+    '}',
+    'try { [$code, $body] = AiAgentService::handleApi($in); }',
+    'catch (\Throwable $e) { \App\Services\AiTaskCallbackAuth::finish($cb[\'claim\'], 500); throw $e; }',
+    '\App\Services\AiTaskCallbackAuth::finish($cb[\'claim\'], $code);',
+];
+
+/** Pure comparison of two file contents (also used by tests/n8n_guard_selftest.php). */
+function n8n_controller_diff_is_approved(string $base, string $current): bool
+{
+    $b = array_map('trim', preg_split('/\r?\n/', $base)); $c = array_map('trim', preg_split('/\r?\n/', $current));
+    if ($b === $c) return true;                                   // no change at all
+    $n = min(count($b), count($c)); $p = 0;
+    while ($p < $n && $b[$p] === $c[$p]) $p++;                    // common prefix
+    $q = 0;
+    while ($q < $n - $p && $b[count($b) - 1 - $q] === $c[count($c) - 1 - $q]) $q++;   // common suffix (never overlapping the prefix)
+    $bm = array_slice($b, $p, count($b) - $p - $q); $cm = array_slice($c, $p, count($c) - $p - $q);
+    if ($bm !== [N8N_CONTROLLER_REMOVED] || $cm !== N8N_CONTROLLER_ADDED) return false;
+    return $p > 0 && $b[$p - 1] === N8N_CONTROLLER_ANCHOR;        // exactly where it belongs: directly after the agent-task authentication line
+}
+
+function n8n_controller_change_is_approved(string $root): bool
+{
+    $file = 'app/Controllers/N8nController.php';
+    $base = (string)shell_exec('git -C ' . escapeshellarg($root) . ' show ' . release_base($root) . ':' . $file . ' 2>NUL');
+    $cur = (string)@file_get_contents($root . '/' . $file);
+    return $base !== '' && $cur !== '' && n8n_controller_diff_is_approved($base, $cur);
 }
 
 function removed_lines(string $root, string $file): array

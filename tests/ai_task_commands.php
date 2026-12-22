@@ -28,11 +28,11 @@ $env = array_merge(getenv(), [
     'APP_ENV' => 'testing', 'APP_URL' => "http://127.0.0.1:$PA", 'APP_KEY' => $APPKEY, 'APP_DEBUG' => 'false', 'FORCE_HTTPS' => 'false', 'TRUSTED_PROXIES' => '',
     'DB_HOST' => '127.0.0.1', 'DB_PORT' => getenv('DB_PORT') ?: '3306', 'DB_NAME' => $dbName, 'DB_USER' => $dbUser, 'DB_PASS' => $dbPass,
     'META_APP_SECRET' => $APPSECRET, 'WEBHOOK_VERIFY_TOKEN' => $VERIFY, 'META_APP_ID' => '', 'GRAPH_API_BASE' => "http://127.0.0.1:$PM", 'MOCK_STATE' => $tmp . '/mock',
-    'N8N_WEBHOOK_URL' => 'https://n8n.example.test/webhook/awan-inbox-csr-events', 'N8N_AI_TASKS_WEBHOOK_URL' => "http://127.0.0.1:$PN/ai-tasks", 'N8N_WEBHOOK_SECRET' => 'test-secret-' . bin2hex(random_bytes(8)), 'N8N_API_URL' => '', 'N8N_API_KEY' => '', 'SETUP_KEY' => '',
+    'N8N_WEBHOOK_URL' => 'https://n8n.example.test/webhook/awan-inbox-csr-events', 'N8N_AI_TASKS_WEBHOOK_URL' => "http://127.0.0.1:$PN/ai-tasks", 'N8N_WEBHOOK_SECRET' => 'test-secret-' . bin2hex(random_bytes(8)), 'N8N_AI_TASKS_HMAC_KEY' => 'test-hmac-key-' . bin2hex(random_bytes(20)), 'N8N_API_URL' => '', 'N8N_API_KEY' => '', 'SETUP_KEY' => '',
 ]);
 foreach ($env as $k => $v) putenv("$k=$v");
 $php = PHP_BINARY; $procs = [];
-$admin = new PDO('mysql:host=127.0.0.1;charset=utf8mb4', $dbUser, $dbPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$admin = new PDO('mysql:host=127.0.0.1;port=' . (int)(getenv('DB_PORT') ?: 3306) . ';charset=utf8mb4', $dbUser, $dbPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 register_shutdown_function(function () use (&$procs, $admin, $dbName, $keep, $tmp, $root) {
     foreach ($procs as $proc) if (is_resource($proc)) { $s = proc_get_status($proc); if ($s['running']) { if (PHP_OS_FAMILY === 'Windows') exec('taskkill /F /T /PID ' . (int)$s['pid'] . ' >NUL 2>&1'); else proc_terminate($proc); } proc_close($proc); }
     if (!$keep) $admin->exec("DROP DATABASE IF EXISTS `$dbName`");
@@ -48,7 +48,7 @@ $admin->exec("DROP DATABASE IF EXISTS `$dbName`"); $admin->exec("CREATE DATABASE
 $mig = $run([$php, 'database/migrate.php']);
 if (!str_contains($mig, '027_')) exit("Migrations failed:\n$mig\n");
 require_once $root . '/app/bootstrap.php';
-$pdo = new PDO("mysql:host=127.0.0.1;dbname=$dbName;charset=utf8mb4", $dbUser, $dbPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
+$pdo = new PDO("mysql:host=127.0.0.1;port=" . (int)(getenv('DB_PORT') ?: 3306) . ";dbname=$dbName;charset=utf8mb4", $dbUser, $dbPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
 $one = function (string $sql, array $a = []) use ($pdo) { $s = $pdo->prepare($sql); $s->execute($a); return $s->fetchColumn(); };
 $all = function (string $sql, array $a = []) use ($pdo) { $s = $pdo->prepare($sql); $s->execute($a); return $s->fetchAll(); };
 $exec = function (string $sql, array $a = []) use ($pdo) { $pdo->prepare($sql)->execute($a); return (int)$pdo->lastInsertId(); };
@@ -361,6 +361,7 @@ t(count($ap) === 1 && $ap[0]['decision'] === 'approved' && $ap[0]['decided_by_na
 t((string)$one('SELECT decision FROM ai_agent_tasks WHERE external_id=?', [$ua1]) === 'approved' && (int)$one('SELECT decided_by FROM ai_agent_tasks WHERE external_id=?', [$ua1]) === $U['root'], 'the task row carries the live decision and approver too');
 $dn = array_values(array_filter($decisions(), fn($x) => ($x['body']['task']['id'] ?? '') === $ua1));
 t(count($dn) === 1 && $dn[0]['valid'] === true && ($dn[0]['body']['decision'] ?? '') === 'approved' && ($dn[0]['body']['decided_by']['name'] ?? '') === 'U root' && $ap[0]['notify_status'] === 'sent', 'n8n is told (ai.task.decision, signed) who approved');
+t(($dn[0]['hmac_ok'] ?? null) === true && preg_match('/^v1=[0-9a-f]{64}$/', (string)($dn[0]['task_sig'] ?? '')) === 1, 'decision event: the n8n-side check (note signed, fixed Inbox callback url) accepts the PHP signature (' . ($dn[0]['hmac_why'] ?? 'none') . ')');
 t($dec('root', $a1, 'approve')['code'] === 422 && (int)$one('SELECT COUNT(*) FROM ai_task_approvals WHERE command_id=?', [$a1]) === 1, 'a second decision on the same approval is refused (no double approval)');
 $r = $report(['agent' => 'fx-sales', 'external_id' => $ua1, 'status' => 'completed', 'output' => 'Sent after approval.', 'execution_id' => 'exec-appr-1']);
 t($r['code'] === 200 && ($listed($ua1)['status'] ?? '') === 'completed', 'after approval n8n continues and completes it with a verified result');
@@ -532,6 +533,13 @@ $nr = $post('adm', ['instruction' => 'Summarise this support complaint for the t
 t($nr['code'] === 200 && $nrow && (int)$nrow['agent_id'] === $NORA && $nrow['routing_method'] === 'selected', 'a task sent to Nora is routed to Nora');
 $nd = array_values(array_filter($deliveries(), fn($d) => ($d['body']['task']['id'] ?? '') === $nu));
 t(count($nd) === 1 && ($nd[0]['body']['agent']['slug'] ?? '') === 'nora-ai-csr' && ($nd[0]['body']['agent']['department'] ?? '') === 'Customer Support' && ($nd[0]['body']['task']['external_id'] ?? '') === $nu && str_ends_with((string)($nd[0]['body']['report']['url'] ?? ''), '/api/n8n/agent-task') && $nd[0]['valid'] === true, 'n8n receives agent.slug nora-ai-csr, her department, the external_id and the callback URL (signed)');
+// Real deliveries to Nora (created + decision) for the PHP <-> n8n compatibility test (tests/n8n_hmac_compat.js runs the n8n node code on them)
+$cu = $post('adm', ['instruction' => "Reply to the parent about the fee challan.\nMention the due date \u{2014} and keep it polite (\"thanks\" / ok)", 'agent_id' => $NORA]); $cc = $cu['json']['command'] ?? []; $ccu = $cc['uuid'] ?? '';
+$report(['agent' => 'nora-ai-csr', 'external_id' => $ccu, 'status' => 'needs_approval', 'output' => 'Draft reply', 'note' => 'Please check']);
+$dec('root', (int)$cc['id'], 'approve', "Approved \u{2014} send it.\nThanks");
+$cd = array_values(array_filter($deliveries(), fn($d) => ($d['body']['task']['id'] ?? '') === $ccu)); $cdec = array_values(array_filter($decisions(), fn($d) => ($d['body']['task']['id'] ?? '') === $ccu));
+t(count($cd) === 1 && count($cdec) === 1 && ($cd[0]['hmac_ok'] ?? null) === true && ($cdec[0]['hmac_ok'] ?? null) === true && ($cdec[0]['body']['agent']['slug'] ?? '') === 'nora-ai-csr', 'Nora created and decision deliveries are both accepted by the receiver-side HMAC check (' . ($cd[0]['hmac_why'] ?? '-') . ' / ' . ($cdec[0]['hmac_why'] ?? '-') . ')');
+if (getenv('HMAC_CAPTURE_FILE')) file_put_contents(getenv('HMAC_CAPTURE_FILE'), json_encode(['key' => $env['N8N_AI_TASKS_HMAC_KEY'], 'origin' => $APP, 'created' => $cd[0] ?? null, 'decision' => $cdec[0] ?? null]));
 $nrep = fn(array $x) => $report(array_merge(['agent' => 'nora-ai-csr', 'external_id' => $nu], $x));
 t($nrep(['status' => 'running'])['code'] === 200 && ($listed($nu)['status'] ?? '') === 'running', 'running callback for nora-ai-csr is accepted');
 $r = $nrep(['status' => 'completed', 'output' => 'Summary: customer asks about fee challan.']);
@@ -553,11 +561,331 @@ $hira1 = $all("SELECT * FROM ai_agents WHERE slug IN ('hira-csr-agent','whatsapp
 foreach ($hira0 as &$h) unset($h['updated_at'], $h['last_seen_at']); foreach ($hira1 as &$h) unset($h['updated_at'], $h['last_seen_at']); unset($h);
 t($hira0 === $hira1 && count($hira1) === 2, 'hira-csr-agent and whatsapp-ai are unchanged');
 t((int)$one("SELECT COUNT(*) FROM ai_agents WHERE slug='nora-ai-csr'") === 1 && (function () use ($root, $pdo) { $f = require $root . '/database/migrations/036_nora_ai_agent.php'; $f($pdo); return (int)$pdo->query("SELECT COUNT(*) FROM ai_agents WHERE slug='nora-ai-csr'")->fetchColumn() === 1; })(), 'running migration 036 again does not duplicate Nora');
+g('HMAC signature (X-Awan-Task-Signature)');
+$KEY = (string)$env['N8N_AI_TASKS_HMAC_KEY']; $SIG = App\Services\AiTaskSignature::class;
+$n8n('reset');
+$r = $post('adm', ['instruction' => "Line one\nLine two — with ünïcode, \"quotes\" and a / slash", 'agent_id' => $SALES]); $hu = $r['json']['command']['uuid'] ?? '';
+$d = $deliveries(); $d1 = $d[0] ?? [];
+t(count($d) === 1 && ($d1['hmac_ok'] ?? null) === true, 'created event: the n8n-side check (same fields, same order) accepts the PHP signature (' . ($d1['hmac_why'] ?? 'no delivery') . ')');
+t(preg_match('/^v1=[0-9a-f]{64}$/', (string)($d1['task_sig'] ?? '')) === 1 && preg_match('/^[0-9]{10}$/', (string)($d1['ts'] ?? '')) === 1 && abs(time() - (int)$d1['ts']) <= 60, 'header is v1= + 64 lowercase hex, timestamp is a 10-digit Unix time close to now');
+t(($d1['valid'] ?? false) === true, 'the existing X-Awan-Signature (n8n Header Auth) is still sent unchanged');
+$fields = $SIG::fieldsFromBody($d1['body'], (string)$d1['event_id'], (string)$d1['body']['report']['url']);
+$exp = 'v1=' . hash_hmac('sha256', implode("\n", ['v1', $d1['ts'], $d1['event_id'], 'ai.task.created', $hu, 'fx-sales', 'selected', '', $d1['body']['report']['url'], $d1['body']['task']['instruction']]), $KEY);
+t(hash_equals($exp, (string)$d1['task_sig']), 'signature equals HMAC-SHA256 over the ten fields joined by newlines, written out independently of the class (multi-line, unicode, quotes and slash in the instruction)');
+t(($d1['body']['event_id'] ?? '') === ($d1['event_id'] ?? 'x'), 'event id in the header and in the body is the same value that is signed');
+$raw = hash_hmac('sha256', json_encode($d1['body'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), $KEY);
+t(!hash_equals('v1=' . $raw, (string)$d1['task_sig']), 'the raw JSON body is NOT what is signed (n8n contract)');
+$ver = fn(array $f, string $ts, string $sig, ?int $now = null) => $SIG::verify($KEY, $ts, $sig, $f, $now);
+$ts = (string)$d1['ts']; $sg = (string)$d1['task_sig'];
+t($ver($fields, $ts, $sg) === '', 'valid signature verifies');
+t($ver(['event_id' => 'aaaaaaaa-0000-4000-8000-000000000000'] + $fields, $ts, $sg) === 'invalid signature', 'altered event id → invalid');
+t($ver(['text' => $fields['text'] . ' '] + $fields, $ts, $sg) === 'invalid signature', 'altered instruction (one added space) → invalid');
+foreach (['external_id' => 'other-task', 'agent_slug' => 'hira-csr-agent', 'routing_method' => 'keyword', 'decision' => 'approved', 'report_url' => 'https://evil.example/api/n8n/agent-task', 'event_type' => 'ai.task.decision'] as $k => $v)
+    t($ver([$k => $v] + $fields, $ts, $sg) === 'invalid signature', "altered $k → invalid");
+t($ver($fields, (string)((int)$ts + 1), $sg) === 'invalid signature', 'wrong timestamp (+1 s, same signature) → invalid');
+t($ver($fields, $ts, 'v1=' . str_repeat('0', 64)) === 'invalid signature', 'well-formed but wrong signature → invalid');
+t($ver($fields, $ts, '') === 'missing or malformed signature' && $ver($fields, $ts, substr($sg, 3)) === 'missing or malformed signature' && $ver($fields, $ts, strtoupper($sg)) === 'missing or malformed signature', 'missing, prefix-less and upper-case signatures are refused');
+t($ver($fields, '', $sg) === 'missing or expired timestamp' && $ver($fields, 'abc', $sg) === 'missing or expired timestamp' && $ver($fields, '12345', $sg) === 'missing or expired timestamp', 'missing or non-10-digit timestamp is refused');
+$sg2 = $SIG::sign($KEY, (string)(time() - 301), $fields);
+t($ver($fields, (string)(time() - 301), $sg2) === 'missing or expired timestamp' && $ver($fields, (string)(time() + 301), $SIG::sign($KEY, (string)(time() + 301), $fields)) === 'missing or expired timestamp', 'expired (301 s old) and future-dated (301 s ahead) requests are refused, even when correctly signed');
+t($ver($fields, (string)(time() - 299), $SIG::sign($KEY, (string)(time() - 299), $fields)) === '', 'a request 299 s old is still accepted');
+t($SIG::verify('another-key-another-key-another-key!', $ts, $sg, $fields) === 'invalid signature' && $SIG::verify('', $ts, $sg, $fields) === 'signature check is not configured', 'a different key, or no key, never verifies');
+// a copy of the real delivery, sent again over HTTP to the n8n test double (which runs the same check)
+$replay = function (array $body, string $ts, string $sig, string $eid) use ($PN, $n8n, $KEY): array {
+    $n8n('reset'); $ch = curl_init("http://127.0.0.1:$PN/ai-tasks");
+    curl_setopt_array($ch, [CURLOPT_POST => 1, CURLOPT_POSTFIELDS => json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), CURLOPT_RETURNTRANSFER => 1, CURLOPT_TIMEOUT => 10,
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'X-Awan-Event-Id: ' . $eid, 'X-Awan-Event-Type: ' . $body['event_type'], 'X-Awan-Timestamp: ' . $ts, 'X-Awan-Task-Signature: ' . $sig]]);
+    curl_exec($ch); curl_close($ch); $l = $n8n('log') ?: []; return end($l) ?: [];
+};
+$b = $d1['body']; $e = (string)$d1['event_id'];
+t(($replay($b, $ts, $sg, $e)['hmac_ok'] ?? null) === true, 'HTTP: the untouched request is accepted by the receiver check');
+$b2 = $b; $b2['task']['instruction'] .= '!';
+t(($replay($b2, $ts, $sg, $e)['hmac_ok'] ?? null) === false, 'HTTP: the same request with an altered instruction is rejected');
+t(($replay($b, $ts, $sg, 'aaaaaaaa-0000-4000-8000-000000000000')['hmac_ok'] ?? null) === false, 'HTTP: the same request with another X-Awan-Event-Id header is rejected');
+t(($replay($b, $ts, '', $e)['hmac_ok'] ?? null) === false, 'HTTP: the same request without the signature header is rejected');
+t(($replay($b, (string)(time() - 400), $sg, $e)['hmac_ok'] ?? null) === false, 'HTTP: a captured request replayed with an old timestamp is rejected (after 300 s the signature alone no longer works)');
+// retry: same event id, a fresh signature on every attempt, both accepted by the receiver
+$n8n('reset'); $n8n('fail', ['n' => 1, 'code' => 500]);
+$r = $post('adm', ['instruction' => 'HMAC retry check for the follow-up queue', 'agent_id' => $SALES]); $ru = $r['json']['command']['uuid'] ?? '';
+$due(); $cron(); $dl = $deliveries();
+t(count($dl) === 2 && $dl[0]['event_id'] === $dl[1]['event_id'] && ($dl[0]['code'] ?? 0) === 500 && ($dl[1]['code'] ?? 0) === 200 && ($dl[0]['hmac_ok'] ?? null) === true && ($dl[1]['hmac_ok'] ?? null) === true && $cmdRow($ru)['dispatch_status'] === 'sent', 'after a 500 the retry keeps the event id, is signed again and is accepted (retry/duplicate behaviour unchanged)');
+$n8n('reset');
+// decision events
+$dec = $decisions();
+// (decision events are checked where they are created, see the approval group; here only the signing text)
+$df = ['event_id' => 'e1e1e1e1-0000-4000-8000-000000000001', 'event_type' => 'ai.task.decision', 'external_id' => 'task-9', 'agent_slug' => 'nora-ai-csr', 'routing_method' => '', 'decision' => 'approved', 'report_url' => 'https://inbox.maliksolution.com/api/n8n/agent-task', 'text' => 'ok, go ahead'];
+t($SIG::signingString('1700000000', $df) === "v1\n1700000000\ne1e1e1e1-0000-4000-8000-000000000001\nai.task.decision\ntask-9\nnora-ai-csr\n\napproved\nhttps://inbox.maliksolution.com/api/n8n/agent-task\nok, go ahead", 'decision event: the signing text has the ten fields in order, empty routing.method stays empty, the note is last');
+t($SIG::fieldsFromBody(['event_type' => 'ai.task.decision', 'task' => ['external_id' => 'task-9'], 'agent' => ['slug' => 'nora-ai-csr'], 'decision' => 'approved', 'note' => 'ok, go ahead', 'next' => 'x'], 'e1e1e1e1-0000-4000-8000-000000000001', $df['report_url']) === $df, 'decision body → fields: note (not instruction) is signed, no routing');
+// configuration: no unsigned task ever leaves the Inbox
+$cfgKey = fn(array $o) => $cfgRun($o);
+t(str_starts_with($cfgKey(['N8N_AI_TASKS_HMAC_KEY' => '']), '["missing"') && str_contains($cfgKey(['N8N_AI_TASKS_HMAC_KEY' => '']), 'N8N_AI_TASKS_HMAC_KEY'), 'no HMAC key → "missing" (tasks stay queued, nothing is sent unsigned)');
+t(str_starts_with($cfgKey(['N8N_AI_TASKS_HMAC_KEY' => 'short-key']), '["unsafe"'), 'a key shorter than 32 characters is refused');
+t(str_starts_with($cfgKey(['N8N_AI_TASKS_HMAC_KEY' => (string)$env['N8N_WEBHOOK_SECRET'] . str_repeat('x', 40), 'N8N_WEBHOOK_SECRET' => (string)$env['N8N_WEBHOOK_SECRET']]), '["ok"') , 'a long dedicated key is accepted');
+$same = str_repeat('s', 40);
+t(str_starts_with($cfgKey(['N8N_AI_TASKS_HMAC_KEY' => $same, 'N8N_WEBHOOK_SECRET' => $same]), '["unsafe"'), 'the HMAC key must differ from N8N_WEBHOOK_SECRET');
+t(!str_contains($cfgKey(['N8N_AI_TASKS_HMAC_KEY' => $same, 'N8N_WEBHOOK_SECRET' => $same]), $same) && !str_contains($cfgKey(['N8N_AI_TASKS_HMAC_KEY' => 'short-key']), 'short-key'), 'configuration messages never contain the key');
+$before = count($deliveries());
+$pdo->exec("UPDATE ai_task_requests SET dispatch_status='pending', status='queued', next_attempt_at=NOW() - INTERVAL 1 SECOND WHERE command_uuid=" . $pdo->quote($ru));
+$noKeyEnv = $env; $noKeyEnv['N8N_AI_TASKS_HMAC_KEY'] = '';
+$p = proc_open([$php, 'cron/process_webhooks.php'], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp, $root, $noKeyEnv); stream_get_contents($pp[1]); stream_get_contents($pp[2]); proc_close($p);
+t(count($deliveries()) === $before && $cmdRow($ru)['dispatch_status'] === 'not_configured', 'cron without the key sends nothing and marks the task not_configured (it waits, it is not failed)');
+$p = proc_open([$php, 'cron/process_webhooks.php'], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp, $root, $env); stream_get_contents($pp[1]); stream_get_contents($pp[2]); proc_close($p);
+$pdo->exec("UPDATE ai_task_requests SET next_attempt_at=NOW() - INTERVAL 1 SECOND WHERE command_uuid=" . $pdo->quote($ru)); $cron();
+t(count($deliveries()) === $before + 1 && $cmdRow($ru)['dispatch_status'] === 'sent', 'once the key is configured the waiting task is delivered by the next cron run (queued tasks recover)');
+t(!str_contains((string)@file_get_contents("$tmp/n8n.out") . (string)@file_get_contents("$tmp/n8n.out.err"), $KEY) && !str_contains(json_encode($n8n('log')), $KEY), 'the HMAC key never appears in n8n double output or in anything sent');
+$n8n('reset');
+
+g('Callback HMAC (n8n → Inbox, X-Awan-Callback-Signature, N8N_AI_TASKS_CALLBACK_HMAC)');
+$CBK = (string)$env['N8N_AI_TASKS_HMAC_KEY']; $CBSIG = App\Services\AiTaskSignature::class; $CBA = App\Services\AiTaskCallbackAuth::class;
+$cbServer = function (int $port, array $over) use ($php, $root, $env, &$procs, $tmp): void {
+    $e = array_merge($env, $over);
+    $procs[] = proc_open([$php, '-S', "127.0.0.1:$port", $root . '/tests/router.php'], [0 => ['file', 'NUL', 'r'], 1 => ['file', "$tmp/cb$port.out", 'w'], 2 => ['file', "$tmp/cb$port.err", 'w']], $pp, $root, $e);
+    for ($i = 0, $up = false; $i < 60 && !$up; $i++) { $c = curl_init("http://127.0.0.1:$port/login"); curl_setopt_array($c, [CURLOPT_RETURNTRANSFER => 1, CURLOPT_TIMEOUT => 2]); curl_exec($c); $up = curl_getinfo($c, CURLINFO_RESPONSE_CODE) > 0; curl_close($c); if (!$up) usleep(250000); }
+};
+$P_OPT = 8341; $P_REQ = 8342; $P_NOKEY = 8343; $P_TYPO = 8344; $P_OFF = $PA;
+$cbServer($P_OPT, ['N8N_AI_TASKS_CALLBACK_HMAC' => 'optional']); $cbServer($P_REQ, ['N8N_AI_TASKS_CALLBACK_HMAC' => 'required']);
+$cbServer($P_NOKEY, ['N8N_AI_TASKS_CALLBACK_HMAC' => 'required', 'N8N_AI_TASKS_HMAC_KEY' => '']); $cbServer($P_TYPO, ['N8N_AI_TASKS_CALLBACK_HMAC' => 'requird']);
+$nodeSign = function (array $items, string $ts) use ($CBK, $root): ?array {
+    $p = @proc_open(['node', $root . '/tests/n8n_callback_sign.js'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp, $root);
+    if (!is_resource($p)) return null;
+    fwrite($pp[0], json_encode(['key' => $CBK, 'ts' => $ts, 'items' => $items])); fclose($pp[0]);
+    $o = stream_get_contents($pp[1]); stream_get_contents($pp[2]); proc_close($p);
+    return json_decode($o, true);
+};
+$cbSend = function (int $port, array $body, array $hdr = [], ?string $shared = null) use ($SECRET, $pdo): array {
+    $pdo->exec("DELETE FROM rate_limits WHERE bucket LIKE 'n8n-cb-bad:%'");   // the 401 limiter (30/min per IP) is not what these checks are about
+    $h = ['X-Awan-Signature: ' . ($shared ?? $SECRET)];
+    foreach ($hdr as $k => $v) $h[] = $v === '' ? "$k;" : "$k: $v";
+    return http('POST', "http://127.0.0.1:$port/api/n8n/agent-task", ['raw' => json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), 'headers' => $h]);
+};
+$mkNora = fn(string $text): string => (string)($post('adm', ['instruction' => $text, 'agent_id' => $NORA])['json']['command']['uuid'] ?? '');
+$ev = fn() => 'cbtest-' . bin2hex(random_bytes(8));
+$replays = fn() => (int)$one('SELECT COUNT(*) FROM n8n_callback_replays');
+$ts = (string)time();
+$u = [];
+foreach (['run', 'done', 'fail', 'appr', 'stuck', 'x1', 'x2', 'x3', 'x4', 'x5', 'x6', 'x7', 'x8', 'x9', 'dup', 'ret', 'miss', 'e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7', 'e8', 'e9'] as $k) $u[$k] = $mkNora("Callback HMAC check $k");
+t(count(array_filter($u)) === count($u) && $replays() === 0, 'setup: Nora tasks exist and the replay store is empty');
+$e1 = $ev(); $e2 = $ev(); $e3 = $ev(); $e4 = $ev();
+$items = [
+    ['kind' => 'running', 'external_id' => $u['run'], 'event_id' => $e1],
+    ['kind' => 'completed', 'external_id' => $u['done'], 'event_id' => $e2, 'output' => "Reply drafted.\nLine two \u{2014} unicode, \"quotes\" / slash", 'execution_id' => 'exec-9001', 'workflow_id' => 'wf-nora'],
+    ['kind' => 'failed', 'external_id' => $u['fail'], 'event_id' => $e3, 'error' => 'Nora AI error: timeout', 'execution_id' => 'exec-9002', 'workflow_id' => 'wf-nora'],
+    ['kind' => 'completed', 'needs_approval' => true, 'external_id' => $u['appr'], 'event_id' => $e4, 'output' => 'Draft for approval', 'execution_id' => 'exec-9003', 'workflow_id' => 'wf-nora'],
+    ['kind' => 'stuck', 'external_id' => $u['stuck'], 'event_id' => '', 'error' => 'The run stopped before finishing. Use Retry to run the task again.'],
+];
+$V = $nodeSign($items, $ts);
+$hasNode = is_array($V) && count($V) === 5;
+if (!$hasNode) echo "  SKIP node is not available: the JavaScript-signed checks use PHP signing instead\n";
+$php_sign = function (array $item, string $ts) use ($CBK, $CBSIG): array {   // fallback only when node is missing
+    $st = $item['kind'] === 'running' ? 'running' : ($item['kind'] === 'completed' ? (empty($item['needs_approval']) ? 'completed' : 'needs_approval') : 'failed');
+    $b = ['agent' => 'nora-ai-csr', 'external_id' => $item['external_id'], 'status' => $st];
+    if ($item['kind'] === 'completed') $b += ['output' => $item['output'], 'execution_id' => $item['execution_id'], 'workflow_id' => $item['workflow_id']];
+    if ($item['kind'] === 'failed') $b += ['error' => $item['error'], 'execution_id' => $item['execution_id'], 'workflow_id' => $item['workflow_id']];
+    if ($item['kind'] === 'stuck') $b += ['error' => $item['error']];
+    $f = $CBSIG::callbackFields($b, (string)$item['event_id']); $h = ['X-Awan-Timestamp' => $ts, 'X-Awan-Callback-Signature' => $CBSIG::signCallback($CBK, $ts, $f)]; if ($item['event_id'] !== '') $h['X-Awan-Event-Id'] = $item['event_id'];
+    return ['kind' => $item['kind'], 'headers' => $h, 'body' => $b];
+};
+if (!$hasNode) $V = array_map(fn($i) => $php_sign($i, $ts), $items);
+$one1 = fn(array $item, string $tt) => ($nodeSign([$item], $tt)[0] ?? null) ?: $php_sign($item, $tt);
+$src = $hasNode ? 'JavaScript-signed' : 'PHP-signed';
+
+// -- independent check of the signing text (written out by hand, not via the class)
+$f0 = $CBSIG::callbackFields(['agent' => 'nora-ai-csr', 'external_id' => 'T-1', 'status' => 'running'], 'ev-0000001');
+t($CBSIG::callbackSigningString('1700000000', $f0) === "v1-callback\n1700000000\nev-0000001\nnora-ai-csr\nT-1\nrunning\n\n\n", 'running: nine fields, execution_id / workflow_id / text stay empty strings (separators kept)');
+$f1 = $CBSIG::callbackFields(['agent' => 'nora-ai-csr', 'external_id' => 'T-1', 'status' => 'failed', 'error' => 'boom'], '');
+t($CBSIG::callbackSigningString('1700000000', $f1) === "v1-callback\n1700000000\n\nnora-ai-csr\nT-1\nfailed\n\n\nboom", 'recovery failed: empty event_id, execution_id and workflow_id are empty strings; the error is last');
+t($CBSIG::signCallback($CBK, '1700000000', $f0) === 'v1=' . hash_hmac('sha256', "v1-callback\n1700000000\nev-0000001\nnora-ai-csr\nT-1\nrunning\n\n\n", $CBK), 'signature = v1= + HMAC-SHA256 HEX of that text');
+t($CBSIG::signCallback($CBK, '1700000000', $f0) !== $CBSIG::sign($CBK, '1700000000', ['event_id' => 'ev-0000001', 'event_type' => 'ai.task.created', 'external_id' => 'T-1', 'agent_slug' => 'nora-ai-csr', 'routing_method' => '', 'decision' => '', 'report_url' => '', 'text' => '']), 'a callback signature differs from any Inbox→n8n signature (own direction tag)');
+if ($hasNode) {
+    $chk = true;
+    foreach ($V as $x) { $f = $CBSIG::callbackFields($x['body'], (string)($x['headers']['X-Awan-Event-Id'] ?? '')); $chk = $chk && $CBSIG::callbackSigningString($ts, $f) === $x['sign_input'] && $CBSIG::verifyCallback($CBK, $ts, $x['headers']['X-Awan-Callback-Signature'], $f) === ''; }
+    t($chk, 'the n8n-side JavaScript builds exactly the signing text PHP builds, for all four callbacks (running, completed/needs_approval, failed, recovery failed)');
+}
+
+// -- mode off (default): nothing changes, signature headers are ignored
+$r = $cbSend($P_OFF, ['agent' => 'nora-ai-csr', 'external_id' => $u['x1'], 'status' => 'running']);
+t($r['code'] === 200 && ($listed($u['x1'])['status'] ?? '') === 'running', 'off (default): an unsigned Nora callback is processed exactly as before');
+$r = $cbSend($P_OFF, ['agent' => 'nora-ai-csr', 'external_id' => $u['x2'], 'status' => 'running', 'title' => 'extra field'], ['X-Awan-Timestamp' => $ts, 'X-Awan-Callback-Signature' => 'v1=' . str_repeat('0', 64)]);
+t($r['code'] === 200 && $replays() === 0, 'off: signature headers (even wrong ones) and extra fields are ignored, nothing is stored');
+
+// -- optional
+$r0 = $replays(); $res = [];
+foreach ($V as $i => $x) $res[$i] = $cbSend($P_OPT, $x['body'], $x['headers']);
+t($res[0]['code'] === 200 && ($listed($u['run'])['status'] ?? '') === 'running', "optional: $src running callback is accepted and processed");
+t($res[1]['code'] === 200 && ($listed($u['done'])['status'] ?? '') === 'completed' && str_contains((string)$listed($u['done'])['result'], 'Line two'), "optional: $src completed callback (multi-line unicode output) is accepted; the result is stored");
+t($res[2]['code'] === 200 && ($listed($u['fail'])['status'] ?? '') === 'failed', "optional: $src failed callback is accepted");
+t($res[3]['code'] === 200 && ($listed($u['appr'])['status'] ?? '') === 'awaiting_approval', "optional: $src needs_approval callback is accepted");
+t($res[4]['code'] === 200 && ($listed($u['stuck'])['status'] ?? '') === 'failed' && !isset($V[4]['headers']['X-Awan-Event-Id']), "optional: $src recovery 'stuck' failed callback is accepted with NO event id, execution id or workflow id");
+t($replays() === $r0 + 5, 'optional: one replay-store row per verified callback');
+t((int)$one('SELECT COUNT(*) FROM n8n_callback_replays WHERE sig_hash=?', [hash('sha256', 'callback|' . $V[1]['headers']['X-Awan-Callback-Signature'])]) === 1 && (int)$one('SELECT COUNT(*) FROM n8n_callback_replays WHERE sig_hash=?', [$V[1]['headers']['X-Awan-Callback-Signature']]) === 0, 'only a hash of the signature is stored, never the signature');
+$r = $cbSend($P_OPT, ['agent' => 'nora-ai-csr', 'external_id' => $u['x3'], 'status' => 'running']);
+t($r['code'] === 200 && ($listed($u['x3'])['status'] ?? '') === 'running', 'optional: a callback without any signature header is still accepted (transition period, shared secret only)');
+$r = $cbSend($P_OPT, ['agent' => 'nora-ai-csr', 'external_id' => $u['x3'], 'status' => 'running'], [], 'wrong-shared-secret-wrong-shared');
+t($r['code'] === 401 && ($r['json']['error'] ?? '') === 'Invalid signature', 'the existing shared-secret check is unchanged and still runs first');
+
+// -- tampering, headers, timestamps (a signature that is present must be valid)
+$base = $one1(['kind' => 'completed', 'external_id' => $u['x4'], 'event_id' => $e1 . 'x', 'output' => 'Original output', 'execution_id' => 'exec-1', 'workflow_id' => 'wf-1'], $ts);
+$mut = function (callable $fn) use ($base) { $b = $base['body']; $h = $base['headers']; $fn($b, $h); return [$b, $h]; };
+$before = $replays();
+$cases = [
+    'altered output' => function (&$b, &$h) { $b['output'] .= ' '; }, 'altered status' => function (&$b, &$h) { $b['status'] = 'failed'; },
+    'altered external_id' => function (&$b, &$h) { $b['external_id'] .= '2'; }, 'altered execution_id' => function (&$b, &$h) { $b['execution_id'] = 'exec-2'; },
+    'altered workflow_id' => function (&$b, &$h) { $b['workflow_id'] = 'wf-2'; }, 'altered agent' => function (&$b, &$h) { $b['agent'] = 'Nora-AI-CSR'; },
+    'altered event id' => function (&$b, &$h) { $h['X-Awan-Event-Id'] .= '9'; },
+    'altered timestamp' => function (&$b, &$h) { $h['X-Awan-Timestamp'] = (string)((int)$h['X-Awan-Timestamp'] + 1); }, 'wrong signature' => function (&$b, &$h) { $h['X-Awan-Callback-Signature'] = 'v1=' . str_repeat('a', 64); },
+];
+foreach ($cases as $name => $fn) { [$b, $h] = $mut($fn); $r = $cbSend($P_OPT, $b, $h); t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'invalid_signature' && ($listed($u['x4'])['status'] ?? '') !== 'completed', "tamper: $name → 401 invalid_signature, nothing stored"); }
+$hdrCases = [
+    'missing timestamp' => [function (&$b, &$h) { $h['X-Awan-Timestamp'] = ''; }, 'missing_timestamp'], 'short timestamp' => [function (&$b, &$h) { $h['X-Awan-Timestamp'] = '12345'; }, 'missing_timestamp'],
+    'timestamp header absent' => [function (&$b, &$h) { unset($h['X-Awan-Timestamp']); }, 'missing_timestamp'],
+    'upper-case signature' => [function (&$b, &$h) { $h['X-Awan-Callback-Signature'] = strtoupper($h['X-Awan-Callback-Signature']); }, 'malformed_signature'],
+    'signature without v1=' => [function (&$b, &$h) { $h['X-Awan-Callback-Signature'] = substr($h['X-Awan-Callback-Signature'], 3); }, 'malformed_signature'],
+    'empty signature header' => [function (&$b, &$h) { $h['X-Awan-Callback-Signature'] = ''; }, 'malformed_signature'],
+    'malformed event id' => [function (&$b, &$h) { $h['X-Awan-Event-Id'] = 'bad id!'; }, 'invalid_event_id'],
+    'removed event id (completed)' => [function (&$b, &$h) { unset($h['X-Awan-Event-Id']); }, 'invalid_event_id'],
+    'empty event id header (completed)' => [function (&$b, &$h) { $h['X-Awan-Event-Id'] = ''; }, 'invalid_event_id'],
+    'too short event id' => [function (&$b, &$h) { $h['X-Awan-Event-Id'] = 'abc'; }, 'invalid_event_id'],
+];
+foreach ($hdrCases as $name => [$fn, $why]) { [$b, $h] = $mut($fn); $r = $cbSend($P_OPT, $b, $h); t($r['code'] === 401 && ($r['json']['reason'] ?? '') === $why, "headers: $name → 401 $why"); }
+foreach ([-301 => 'expired (301 s old)', 301 => 'future-dated (301 s ahead)'] as $d => $name) {
+    $tt = (string)(time() + $d); $x = $one1(['kind' => 'running', 'external_id' => $u['x5'], 'event_id' => $ev()], $tt);
+    $r = $cbSend($P_OPT, $x['body'], $x['headers']); t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'expired_timestamp' && ($listed($u['x5'])['status'] ?? '') !== 'running', "timestamp: $name, correctly signed → 401 expired_timestamp, nothing stored");
+}
+$tt = (string)(time() - 290); $x = $one1(['kind' => 'running', 'external_id' => $u['x5'], 'event_id' => $ev()], $tt);
+$r = $cbSend($P_OPT, $x['body'], $x['headers']); t($r['code'] === 200, 'timestamp: 290 s old is still inside ±300 s → accepted');
+t($replays() === $before + 1, 'rejected callbacks (401 / 422) never consume a replay-store row');
+
+// -- event id contract: empty only for the recovery callback (Report Stuck Failed); every other status needs a valid non-empty id
+$noEid = [
+    'running' => [['kind' => 'running', 'external_id' => $u['e1'], 'event_id' => '']],
+    'completed' => [['kind' => 'completed', 'external_id' => $u['e2'], 'event_id' => '', 'output' => 'x', 'execution_id' => 'exec-e2', 'workflow_id' => 'wf-e']],
+    'needs_approval' => [['kind' => 'completed', 'needs_approval' => true, 'external_id' => $u['e3'], 'event_id' => '', 'output' => 'x', 'execution_id' => 'exec-e3', 'workflow_id' => 'wf-e']],
+    'failed (Report Failed: execution_id and workflow_id set)' => [['kind' => 'failed', 'external_id' => $u['e4'], 'event_id' => '', 'error' => 'boom', 'execution_id' => 'exec-e4', 'workflow_id' => 'wf-e']],
+    'failed with only workflow_id set' => [['kind' => 'failed', 'external_id' => $u['e5'], 'event_id' => '', 'error' => 'boom', 'execution_id' => '', 'workflow_id' => 'wf-e']],
+    'failed with only execution_id set' => [['kind' => 'failed', 'external_id' => $u['e6'], 'event_id' => '', 'error' => 'boom', 'execution_id' => 'exec-e6', 'workflow_id' => '']],
+];
+$beforeEid = $replays();
+foreach ($noEid as $label => [$item]) {
+    $x = $one1($item, $ts);
+    $okHdr = !isset($x['headers']['X-Awan-Event-Id']);
+    foreach ([$P_OPT, $P_REQ] as $port) {
+        $r = $cbSend($port, $x['body'], $x['headers']);
+        t($okHdr && $r['code'] === 401 && ($r['json']['reason'] ?? '') === 'invalid_event_id' && !in_array(($listed($item['external_id'])['status'] ?? ''), ['running', 'completed', 'failed', 'awaiting_approval'], true), "event id: $label, validly signed with an empty event id → 401 invalid_event_id on " . ($port === $P_OPT ? 'optional' : 'required') . ', not processed');
+    }
+    $r = $cbSend($P_OPT, $x['body'], $x['headers'] + ['X-Awan-Event-Id' => '']);
+    t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'invalid_event_id', "event id: $label, with an empty X-Awan-Event-Id header → 401 invalid_event_id");
+}
+t($replays() === $beforeEid, 'event id: refused callbacks consume no replay-store row');
+$rec = $one1(['kind' => 'stuck', 'external_id' => $u['e7'], 'event_id' => '', 'error' => 'The run stopped before finishing.'], $ts);
+t(!isset($rec['headers']['X-Awan-Event-Id']) && !array_key_exists('execution_id', $rec['body']) && !array_key_exists('workflow_id', $rec['body']), 'event id: the recovery callback is built without event id, execution_id and workflow_id');
+$r = $cbSend($P_REQ, $rec['body'], $rec['headers']);
+t($r['code'] === 200 && ($listed($u['e7'])['status'] ?? '') === 'failed', 'event id: the recovery (Report Stuck Failed) callback without event id is accepted, also in required mode');
+$rec2 = $one1(['kind' => 'failed', 'external_id' => $u['e8'], 'event_id' => '', 'error' => 'The run stopped', 'execution_id' => '', 'workflow_id' => ''], $ts);
+$r = $cbSend($P_OPT, $rec2['body'], $rec2['headers']);
+t($r['code'] === 200 && ($listed($u['e8'])['status'] ?? '') === 'failed', 'event id: a failed callback whose execution_id and workflow_id are empty strings counts as the recovery callback');
+$rec3 = $one1(['kind' => 'stuck', 'external_id' => $u['e9'], 'event_id' => $ev(), 'error' => 'The run stopped'], $ts);
+$rec3['headers']['X-Awan-Event-Id'] = $rec3['headers']['X-Awan-Event-Id'] ?? 'cbtest-extra-id';
+$r = $cbSend($P_OPT, $rec3['body'], $rec3['headers']);
+t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'invalid_signature', 'event id: adding an event id to a recovery callback that was signed without one is a tampered request (invalid_signature)');
+$in1 = ['agent' => 'nora-ai-csr', 'status' => 'failed']; $in2 = $in1 + ['execution_id' => 'x']; $in3 = ['agent' => 'nora-ai-csr', 'status' => 'completed']; $in4 = $in1 + ['workflow_id' => 'w'];
+t($CBA::isRecoveryCallback($in1) && !$CBA::isRecoveryCallback($in2) && !$CBA::isRecoveryCallback($in3) && !$CBA::isRecoveryCallback($in4) && !$CBA::isRecoveryCallback(['status' => 'running']) && $CBA::isRecoveryCallback($in1 + ['execution_id' => '', 'workflow_id' => '']), 'isRecoveryCallback(): only status failed without execution_id / workflow_id');
+
+// -- unsigned extra fields and wrong types (the signature is valid, the body is not covered by it)
+$rx = $one1(['kind' => 'running', 'external_id' => $u['x6'], 'event_id' => $ev()], $ts);
+foreach (['title' => 'Injected title', 'progress' => 90, 'output' => 'smuggled output', 'parent' => ['agent' => 'x', 'external_id' => 'y'], 'action' => 'task', 'conversation_id' => 1, 'kind' => 'x'] as $k => $v) {
+    $b = $rx['body'] + [$k => $v]; $r = $cbSend($P_OPT, $b, $rx['headers']);
+    t($r['code'] === 422 && ($r['json']['reason'] ?? '') === 'unsigned_field' && ($listed($u['x6'])['status'] ?? '') !== 'running', "unsigned extra field '$k' on a validly signed callback → 422 unsigned_field, not processed");
+}
+$bs = ['agent' => 'nora-ai-csr', 'external_id' => $u['x6'], 'status' => 'queued']; $hs = ['X-Awan-Timestamp' => $ts, 'X-Awan-Event-Id' => 'cbtest-shape-001', 'X-Awan-Callback-Signature' => $CBSIG::signCallback($CBK, $ts, $CBSIG::callbackFields($bs, 'cbtest-shape-001'))];
+$r = $cbSend($P_OPT, $bs, $hs); t($r['code'] === 422 && ($r['json']['reason'] ?? '') === 'invalid_status', 'a signed callback with a status outside the contract (queued) → 422 invalid_status');
+$bn = ['agent' => 'nora-ai-csr', 'external_id' => $u['x6'], 'status' => 'completed', 'output' => 123]; $hn = ['X-Awan-Timestamp' => $ts, 'X-Awan-Event-Id' => 'cbtest-shape-001', 'X-Awan-Callback-Signature' => $CBSIG::signCallback($CBK, $ts, $CBSIG::callbackFields($bn, 'cbtest-shape-001'))];
+$r = $cbSend($P_OPT, $bn, $hn); t($r['code'] === 422 && ($r['json']['reason'] ?? '') === 'invalid_field', 'a non-string field (output: 123) → 422 invalid_field');
+$xe = $one1(['kind' => 'failed', 'external_id' => $u['x7'], 'event_id' => $ev(), 'error' => '', 'execution_id' => 'exec-5', 'workflow_id' => ''], $ts);
+$r = $cbSend($P_OPT, $xe['body'], $xe['headers']); t($r['code'] === 200 && ($listed($u['x7'])['status'] ?? '') === 'failed', 'empty signing fields (error and workflow_id are empty strings) sign and verify correctly');
+
+// -- duplicates / replay
+$rowsBefore = $replays(); $evCount = fn() => (int)$one('SELECT COUNT(*) FROM ai_agent_events');
+$xd = $one1(['kind' => 'completed', 'external_id' => $u['dup'], 'event_id' => $ev(), 'output' => 'First result', 'execution_id' => 'exec-77', 'workflow_id' => 'wf-77'], $ts);
+$r1 = $cbSend($P_OPT, $xd['body'], $xd['headers']);
+t($r1['code'] === 200 && !isset($r1['json']['duplicate']) && ($listed($u['dup'])['status'] ?? '') === 'completed', 'first delivery of a signed callback is processed');
+$pdo->prepare("UPDATE ai_agent_tasks SET output='MARKER-NOT-OVERWRITTEN' WHERE external_id=?")->execute([$u['dup']]); $ec = $evCount();
+$r2 = $cbSend($P_OPT, $xd['body'], $xd['headers']);
+t($r2['code'] === 200 && ($r2['json']['duplicate'] ?? false) === true && ($r2['json']['ok'] ?? false) === true, 'the same signature again → HTTP 200 {ok:true, duplicate:true}');
+t((string)$one('SELECT output FROM ai_agent_tasks WHERE external_id=?', [$u['dup']]) === 'MARKER-NOT-OVERWRITTEN' && $evCount() === $ec, 'the duplicate was NOT processed again (stored output untouched, no new event)');
+$r3 = $cbSend($P_REQ, $xd['body'], $xd['headers']);
+t($r3['code'] === 200 && ($r3['json']['duplicate'] ?? false) === true, 'the replay store is shared by all app instances (same database): the duplicate is recognised on another server too');
+t($replays() === $rowsBefore + 1, 'one row for the delivery and its two duplicates');
+$xr = $one1(['kind' => 'running', 'external_id' => $u['ret'], 'event_id' => $ev()], $ts);
+$th = hash('sha256', 'callback|' . $xr['headers']['X-Awan-Callback-Signature']);
+$pdo->prepare('INSERT INTO n8n_callback_replays (sig_hash, seen_at) VALUES (?, NOW() - INTERVAL 9 MINUTE)')->execute([$th]);
+$r = $cbSend($P_OPT, $xr['body'], $xr['headers']); t($r['code'] === 200 && ($r['json']['duplicate'] ?? false) === true && ($listed($u['ret'])['status'] ?? '') !== 'running', 'a claim seen 9 minutes ago still counts as a duplicate');
+$pdo->prepare('UPDATE n8n_callback_replays SET seen_at = NOW() - INTERVAL 11 MINUTE WHERE sig_hash=?')->execute([$th]);
+$r = $cbSend($P_OPT, $xr['body'], $xr['headers']); t($r['code'] === 200 && !isset($r['json']['duplicate']) && ($listed($u['ret'])['status'] ?? '') === 'running', 'a claim older than 10 minutes is purged and the callback is processed');
+$tk = hash('sha256', 'unit-' . bin2hex(random_bytes(6)));
+t($CBA::claim($tk) === true && $CBA::claim($tk) === false, 'claim(): first caller wins, the second is a duplicate');
+$CBA::finish($tk, 200); t($CBA::claim($tk) === false, 'finish(…, 200) keeps the claim');
+$CBA::finish($tk, 500); t($CBA::claim($tk) === true, 'finish(…, 5xx) releases the claim so the same request can be retried');
+$ct = hash('sha256', 'concurrent-' . bin2hex(random_bytes(8))); $startAt = microtime(true) + 5.0; $cp = []; $cpp = [];
+$ccode = 'require "app/bootstrap.php"; $t=(float)$argv[1]; while (microtime(true) < $t) usleep(100); echo App\Services\AiTaskCallbackAuth::claim($argv[2]) === true ? "C" : "D";';
+for ($i = 0; $i < 12; $i++) $cp[$i] = proc_open([$php, '-r', $ccode, '--', (string)$startAt, $ct], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $cpp[$i], $root, $env);
+$outs = ''; foreach ($cp as $i => $p) { $outs .= stream_get_contents($cpp[$i][1]); stream_get_contents($cpp[$i][2]); proc_close($p); }
+t(substr_count($outs, 'C') === 1 && substr_count($outs, 'D') === 11, 'concurrency: 12 processes claiming the same signature at the same instant → exactly 1 wins, 11 are duplicates (got ' . $outs . ')');
+t((int)$one('SELECT COUNT(*) FROM n8n_callback_replays WHERE sig_hash=?', [$ct]) === 1, 'concurrency: exactly one row stored');
+$pdo->exec('RENAME TABLE n8n_callback_replays TO n8n_callback_replays_off');
+$xm = $one1(['kind' => 'running', 'external_id' => $u['miss'], 'event_id' => $ev()], $ts);
+$r = $cbSend($P_OPT, $xm['body'], $xm['headers']); $rUn = $cbSend($P_OPT, ['agent' => 'nora-ai-csr', 'external_id' => $u['miss'], 'status' => 'running']);
+$pdo->exec('RENAME TABLE n8n_callback_replays_off TO n8n_callback_replays');
+t($r['code'] === 503 && ($r['json']['reason'] ?? '') === 'replay_store_unavailable', 'migration 039 missing: a signed callback is refused with 503 (fail closed; n8n treats 5xx as retry), never processed unprotected');
+t($rUn['code'] === 200 && ($listed($u['miss'])['status'] ?? '') === 'running', 'migration 039 missing: unsigned callbacks in optional mode keep working (no replay store needed)');
+$pdo->prepare('UPDATE ai_agent_tasks SET status=? WHERE external_id=?')->execute(['queued', $u['miss']]);
+$r = $cbSend($P_OPT, $xm['body'], $xm['headers']); t($r['code'] === 200 && ($listed($u['miss'])['status'] ?? '') === 'running', 'once the table is back the same callback is processed (the failed attempt left no claim)');
+$pdo->exec('DELETE FROM n8n_callback_replays');
+
+// -- required
+$r = $cbSend($P_REQ, ['agent' => 'nora-ai-csr', 'external_id' => $u['x8'], 'status' => 'running']);
+t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'missing_signature' && ($listed($u['x8'])['status'] ?? '') !== 'running', 'required: an unsigned Nora task callback → 401 missing_signature');
+$r = $cbSend($P_REQ, ['agent' => 'NORA-AI-CSR', 'external_id' => $u['x8'], 'status' => 'running']);
+t($r['code'] === 401, 'required: the slug cannot be spelled differently to dodge the check (database lookup is case-insensitive)');
+$r = $cbSend($P_REQ, ['agent' => ' nora-ai-csr ', 'external_id' => $u['x8'], 'status' => 'running']);
+t($r['code'] === 401, 'required: surrounding spaces in the slug do not dodge the check either');
+$r = $cbSend($P_REQ, ['agent' => 'nora-ai-csr', 'external_id' => $u['x8'], 'status' => 'running'], ['X-Awan-Timestamp' => $ts]);
+t($r['code'] === 401, 'required: a timestamp alone is not a signature');
+$xq = $one1(['kind' => 'running', 'external_id' => $u['x8'], 'event_id' => $ev()], $ts);
+$r = $cbSend($P_REQ, $xq['body'], $xq['headers']); t($r['code'] === 200 && ($listed($u['x8'])['status'] ?? '') === 'running', 'required: a valid signed callback is processed');
+$r = $cbSend($P_REQ, $xq['body'], $xq['headers']); t($r['code'] === 200 && ($r['json']['duplicate'] ?? false) === true, 'required: the exact request again → 200 duplicate');
+$xq2 = $one1(['kind' => 'running', 'external_id' => $u['x8'], 'event_id' => $ev()], $ts);
+$r = $cbSend($P_REQ, $xq2['body'], $xq2['headers'], 'wrong-shared-secret-wrong-shared'); t($r['code'] === 401 && ($r['json']['error'] ?? '') === 'Invalid signature', 'required: a valid HMAC does not replace the shared secret (both are needed during the transition)');
+$r = $cbSend($P_NOKEY, $xq2['body'], $xq2['headers']); t($r['code'] === 503 && ($r['json']['reason'] ?? '') === 'hmac_not_configured', 'required without N8N_AI_TASKS_HMAC_KEY → 503 (fail closed), never accepted unsigned');
+$r = $cbSend($P_TYPO, ['agent' => 'nora-ai-csr', 'external_id' => $u['x9'], 'status' => 'running']);
+t($r['code'] === 401, 'an unknown mode value (typo "requird") is treated as required, never as off');
+
+// -- everything else is untouched, even in required mode
+$mkOther = (string)($post('adm', ['instruction' => 'Callback HMAC check, another employee', 'agent_id' => $SALES])['json']['command']['uuid'] ?? '');
+$r = $cbSend($P_REQ, ['agent' => 'fx-sales', 'external_id' => $mkOther, 'status' => 'running']); t($r['code'] === 200 && ($listed($mkOther)['status'] ?? '') === 'running', 'required: another AI employee (task callback, unsigned) is unaffected');
+$r = $cbSend($P_REQ, ['agent' => 'hira-csr-agent', 'action' => 'heartbeat']); t($r['code'] === 200, 'required: Hira heartbeat is unaffected');
+$r = $cbSend($P_REQ, ['agent' => 'hira-csr-agent', 'external_id' => 'hira-task-1', 'title' => 'Hira task', 'status' => 'running']); t($r['code'] === 200, 'required: a Hira task callback (title, no signature) is unaffected');
+$r = $cbSend($P_REQ, ['agent' => 'nora-ai-csr', 'action' => 'heartbeat']); t($r['code'] === 200, 'required: heartbeat for Nora herself is unaffected (action is not task)');
+$r = $cbSend($P_REQ, ['agent' => 'nora-ai-csr', 'action' => 'log', 'message' => 'hello', 'external_id' => $u['x8']]); t($r['code'] === 200, 'required: log for Nora is unaffected');
+$r = $cbSend($P_REQ, ['agent' => 'nora-ai-csr', 'action' => 'get', 'external_id' => $u['x8']]); t($r['code'] === 200 && ($r['json']['task']['status'] ?? '') === 'running', 'required: get for Nora is unaffected');
+$r = $cbSend($P_REQ, ['agent' => 'nora-ai-csr', 'action' => 'health']); t(($r['json']['reason'] ?? '') !== 'missing_signature' && $r['code'] !== 401, 'required: health for Nora is not subject to the callback signature');
+$r = http('POST', "http://127.0.0.1:$P_REQ/api/n8n/reply", ['raw' => '{}', 'headers' => ['X-Awan-Signature: ' . $SECRET]]); t(($r['json']['reason'] ?? '') !== 'missing_signature', 'required: /api/n8n/reply is not touched');
+$r = http('POST', "http://127.0.0.1:$P_REQ/api/n8n/action", ['raw' => '{}', 'headers' => ['X-Awan-Signature: ' . $SECRET]]); t(($r['json']['reason'] ?? '') !== 'missing_signature', 'required: /api/n8n/action is not touched');
+
+// -- no secrets anywhere
+$needles = [$CBK, $V[1]['headers']['X-Awan-Callback-Signature'], $V[0]['headers']['X-Awan-Callback-Signature'], $xd['headers']['X-Awan-Callback-Signature']];
+$blob = ''; foreach ([$P_OPT, $P_REQ, $P_NOKEY, $P_TYPO] as $p) $blob .= (string)@file_get_contents("$tmp/cb$p.out") . (string)@file_get_contents("$tmp/cb$p.err");
+foreach (glob("$root/storage/logs/app-*.log") ?: [] as $lf) $blob .= (string)file_get_contents($lf);
+$blob .= json_encode($all('SELECT * FROM n8n_callback_replays')) . json_encode($all('SELECT message FROM ai_agent_events')) . json_encode($all('SELECT * FROM api_logs ORDER BY id DESC LIMIT 300'));
+$leak = false; foreach ($needles as $n) if ($n !== '' && str_contains($blob, $n)) $leak = true;
+t(!$leak, 'neither the HMAC key nor any signature appears in server output, application logs, API logs, events or the replay store');
+[$b, $h] = $mut(function (&$b, &$h) { $b['output'] .= 'z'; }); $r = $cbSend($P_OPT, $b, $h);
+t(!str_contains($r['body'], $CBK) && !str_contains($r['body'], $base['headers']['X-Awan-Callback-Signature']) && !str_contains($r['body'], 'Original output'), 'error responses never echo the key, the signature or the callback output');
+
 g('Scope of this change');
 foreach (glob("$root/storage/ai-commands/*/*") ?: [] as $f) @unlink($f); foreach (glob("$root/storage/ai-commands/*") ?: [] as $d) @rmdir($d);
 $git = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' status --porcelain -- ' . $a));
 t(protected_changed($root, 'app/Services/ConversationService.php app/Controllers/N8nController.php app/Controllers/AuthController.php app/Services/WebhookService.php public/webhooks') === '' && password_change_is_approved($root) && n8n_change_is_approved($root), 'no protected file (N8nService, ConversationService, N8nController, AuthController, AgentController, webhooks) was touched');
-t(!preg_match('/\\S+\\s+database\\/migrations\\/(?!(?:(?:02[789]|03[0-6])_|037_handover_phase1\\.php|038_password_reset_tracking\\.php))/', migration_changes($root)) && str_contains(migration_changes($root), '027_ai_task_commands.php') && str_contains(migration_changes($root), '028_ai_task_approvals.php'), 'the only migration changes are the new 027 and 028 (additive)');
+t(!preg_match('/\\S+\\s+database\\/migrations\\/(?!(?:(?:02[789]|03[0-6])_|037_handover_phase1\\.php|038_password_reset_tracking\\.php|039_n8n_callback_replays\\.php))/', migration_changes($root)) && str_contains(migration_changes($root), '027_ai_task_commands.php') && str_contains(migration_changes($root), '028_ai_task_approvals.php'), 'the only migration changes are the new 027 and 028 (additive)');
 t(!str_contains((string)@file_get_contents("$tmp/app.out") . (string)@file_get_contents("$tmp/app.out.err"), substr($SECRET, 0, 14)), 'the secret never appears in the app server output');
 echo "\n" . ($fail === 0 ? 'PASS' : 'FAIL') . ": $pass checks passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

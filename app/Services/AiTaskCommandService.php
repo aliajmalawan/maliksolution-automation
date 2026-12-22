@@ -49,6 +49,7 @@ final class AiTaskCommandService
         if (($main !== '' && rtrim($main, '/') === rtrim($u, '/')) || basename((string)($p['path'] ?? '')) === N8nService::MASTER_PATH)
             return ['unsafe', 'N8N_AI_TASKS_WEBHOOK_URL must not be the Inbox → n8n (Master) webhook. Use a separate AI-task workflow.'];
         if (strlen(N8nService::secret()) < 16) return ['missing', 'N8N_WEBHOOK_SECRET (16+ characters) is not set.'];
+        if (($why = AiTaskSignature::keyProblem()) !== '') return [AiTaskSignature::key() === '' ? 'missing' : 'unsafe', $why];   // fail closed: no unsigned task ever leaves the Inbox
         return ['ok', $u];
     }
 
@@ -288,13 +289,16 @@ final class AiTaskCommandService
                 ->execute([mb_substr($url, 0, 500), $id]);
             return false;
         }
-        $body = json_encode(self::payload($row), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $payload = self::payload($row);
+        $body = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($body === false) { self::fail($row, 'The task could not be encoded for n8n.', null); return false; }
+        $sig = AiTaskSignature::headers(AiTaskSignature::key(), AiTaskSignature::fieldsFromBody($payload, (string)$payload['event_id'], (string)$payload['report']['url']));   // signs the same values that are in $body
         $ch = curl_init($url);
         curl_setopt_array($ch, [
             CURLOPT_POST => true, CURLOPT_POSTFIELDS => $body, CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 5, CURLOPT_TIMEOUT => 15, CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_PROTOCOLS => env('APP_ENV') === 'testing' ? (CURLPROTO_HTTP | CURLPROTO_HTTPS) : CURLPROTO_HTTPS,
-            CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'X-Awan-Event-Id: ' . self::eventId($row), 'X-Awan-Event-Type: ai.task.created', 'X-Awan-Timestamp: ' . time(),
-                'X-Awan-Signature: ' . N8nService::secret(), 'X-Awan-Attempt: ' . (int)$row['dispatch_attempts']],
+            CURLOPT_HTTPHEADER => array_merge(['Content-Type: application/json', 'X-Awan-Event-Id: ' . $payload['event_id'], 'X-Awan-Event-Type: ai.task.created',
+                'X-Awan-Signature: ' . N8nService::secret(), 'X-Awan-Attempt: ' . (int)$row['dispatch_attempts']], $sig),   // X-Awan-Signature = the n8n webhook's Header Auth; X-Awan-Task-Signature = the HMAC
         ]);
         $resp = curl_exec($ch); $http = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE); $err = $resp === false ? curl_error($ch) : null; curl_close($ch);
 
@@ -614,16 +618,23 @@ final class AiTaskCommandService
         $row = self::row((int)$a['command_id']);
         $agent = $row && $row['agent_id'] ? AiAgentService::find((int)$row['agent_id']) : null;
         $eventId = self::eventIdFor('ai.task.decision:' . $id);
-        $body = json_encode(['contract_version' => 1, 'event_id' => $eventId, 'event_type' => 'ai.task.decision', 'occurred_at' => date('c'),
+        $evt = ['contract_version' => 1, 'event_id' => $eventId, 'event_type' => 'ai.task.decision', 'occurred_at' => date('c'),
             'task' => ['id' => $row['command_uuid'] ?? null, 'external_id' => $row['command_uuid'] ?? null, 'run' => (int)$a['run']],
             'agent' => $agent ? ['slug' => $agent['slug'], 'name' => $agent['name']] : null,
             'decision' => $a['decision'], 'note' => $a['note'], 'decided_by' => ['id' => $a['decided_by'] ? (int)$a['decided_by'] : null, 'name' => $a['decided_by_name']], 'decided_at' => date('c', strtotime((string)$a['decided_at'])),
-            'next' => ['approved' => 'continue the work, then report completed with output and execution_id', 'changes' => 'revise as asked, then report needs_approval again', 'rejected' => 'stop: the task is cancelled'][$a['decision']] ?? ''], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            'next' => ['approved' => 'continue the work, then report completed with output and execution_id', 'changes' => 'revise as asked, then report needs_approval again', 'rejected' => 'stop: the task is cancelled'][$a['decision']] ?? ''];
+        $body = json_encode($evt, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($body === false) {
+            db()->prepare("UPDATE ai_task_approvals SET notify_status='failed', notify_error='The decision could not be encoded for n8n.', notify_locked_at=NULL WHERE id=?")->execute([$id]);
+            return false;
+        }
+        // Decisions carry no report url: the n8n workflow signs its fixed Inbox callback URL, so the same value (this site's /api/n8n/agent-task) is signed here.
+        $sig = AiTaskSignature::headers(AiTaskSignature::key(), AiTaskSignature::fieldsFromBody($evt, $eventId, url('/api/n8n/agent-task')));
         $ch = curl_init($url);
         curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $body, CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 5, CURLOPT_TIMEOUT => 15, CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_PROTOCOLS => env('APP_ENV') === 'testing' ? (CURLPROTO_HTTP | CURLPROTO_HTTPS) : CURLPROTO_HTTPS,
-            CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'X-Awan-Event-Id: ' . $eventId, 'X-Awan-Event-Type: ai.task.decision', 'X-Awan-Timestamp: ' . time(),
-                'X-Awan-Signature: ' . N8nService::secret(), 'X-Awan-Attempt: ' . (int)$a['notify_attempts']]]);
+            CURLOPT_HTTPHEADER => array_merge(['Content-Type: application/json', 'X-Awan-Event-Id: ' . $eventId, 'X-Awan-Event-Type: ai.task.decision',
+                'X-Awan-Signature: ' . N8nService::secret(), 'X-Awan-Attempt: ' . (int)$a['notify_attempts']], $sig)]);
         $resp = curl_exec($ch); $http = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE); $err = $resp === false ? curl_error($ch) : null; curl_close($ch);
         if ($http >= 200 && $http < 300) {
             db()->prepare("UPDATE ai_task_approvals SET notify_status='sent', notified_at=NOW(), notify_http=?, notify_error=NULL, notify_locked_at=NULL WHERE id=?")->execute([$http, $id]);

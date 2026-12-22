@@ -28,7 +28,7 @@ $env = array_merge(getenv(), [
 ]);
 foreach ($env as $k => $v) putenv("$k=$v");
 $php = PHP_BINARY; $proc = null;
-$admin = new PDO('mysql:host=127.0.0.1;charset=utf8mb4', $dbUser, $dbPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$admin = new PDO('mysql:host=127.0.0.1;port=' . (int)(getenv('DB_PORT') ?: 3306) . ';charset=utf8mb4', $dbUser, $dbPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 register_shutdown_function(function () use (&$proc, $admin, $dbName, $keep, $tmp, $root) {
     if (is_resource($proc)) { $s = proc_get_status($proc); if ($s['running']) { if (PHP_OS_FAMILY === 'Windows') exec('taskkill /F /T /PID ' . (int)$s['pid'] . ' >NUL 2>&1'); else proc_terminate($proc); } proc_close($proc); }
     if (!$keep) $admin->exec("DROP DATABASE IF EXISTS `$dbName`");
@@ -40,7 +40,7 @@ $admin->exec("DROP DATABASE IF EXISTS `$dbName`"); $admin->exec("CREATE DATABASE
 $p = proc_open([$php, 'database/migrate.php'], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $root, $env);
 $mig = stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]); proc_close($p); @unlink($root . '/storage/setup.key');
 if (!str_contains($mig, 'applied 020_ai_agent_refs_and_secrets.php') && !str_contains($mig, '020_')) exit("Migrations failed:\n$mig\n");
-$pdo = new PDO("mysql:host=127.0.0.1;dbname=$dbName;charset=utf8mb4", $dbUser, $dbPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
+$pdo = new PDO("mysql:host=127.0.0.1;port=" . (int)(getenv('DB_PORT') ?: 3306) . ";dbname=$dbName;charset=utf8mb4", $dbUser, $dbPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
 $one = function (string $sql, array $a = []) use ($pdo) { $s = $pdo->prepare($sql); $s->execute($a); return $s->fetchColumn(); };
 $exec = function (string $sql, array $a = []) use ($pdo) { $pdo->prepare($sql)->execute($a); return (int)$pdo->lastInsertId(); };
 
@@ -241,7 +241,7 @@ $git = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root
 foreach (['app/Services/ConversationService.php', 'app/Services/N8nService.php', 'app/Controllers/N8nController.php', 'app/Controllers/AuthController.php', 'app/Controllers/AgentController.php',
           'app/Models/Permissions.php', 'app/Services/WebhookService.php', 'app/Services/WhatsAppService.php', 'public/webhooks/whatsapp.php', 'public/index.php'] as $f)
     t($f === 'app/Services/N8nService.php' ? n8n_change_is_approved($root) : ($f === 'app/Controllers/AgentController.php' ? password_change_is_approved($root) : protected_changed($root, escapeshellarg($f)) === ''), $f === 'app/Services/N8nService.php' ? "$f differs from the base only by the approved rules_ai change" : "$f is identical to the release base");
-t($git('status --porcelain -- database ":!database/migrations/037_handover_phase1.php" ":!database/rollback/037_handover_phase1_down.sql" ":!database/migrations/038_password_reset_tracking.php" ":!database/rollback/038_password_reset_tracking_down.sql"') === '', 'no migration and no table was added for this feature (the existing users / agent_channels / conversations / conversation_assignments are used); the approved handover migration 037 and password-reset tracking migration 038 are the only exceptions');
+t($git('status --porcelain -- database ":!database/migrations/037_handover_phase1.php" ":!database/rollback/037_handover_phase1_down.sql" ":!database/migrations/038_password_reset_tracking.php" ":!database/rollback/038_password_reset_tracking_down.sql" ":!database/migrations/039_n8n_callback_replays.php" ":!database/rollback/039_n8n_callback_replays_down.sql"') === '', 'no migration and no table was added for this feature (the existing users / agent_channels / conversations / conversation_assignments are used); the approved handover migration 037 and password-reset tracking migration 038 are the only exceptions');
 
 echo "\n" . ($fail === 0 ? 'PASS' : 'FAIL') . ": $pass checks passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

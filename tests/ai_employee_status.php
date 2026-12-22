@@ -32,7 +32,7 @@ $env = array_merge(getenv(), [
 ]);
 foreach ($env as $k => $v) putenv("$k=$v");
 $php = PHP_BINARY; $procs = [];
-$admin = new PDO('mysql:host=127.0.0.1;charset=utf8mb4', $dbUser, $dbPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$admin = new PDO('mysql:host=127.0.0.1;port=' . (int)(getenv('DB_PORT') ?: 3306) . ';charset=utf8mb4', $dbUser, $dbPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 register_shutdown_function(function () use (&$procs, $admin, $dbName, $keep, $tmp, $root) {
     foreach ($procs as $proc) if (is_resource($proc)) { $s = proc_get_status($proc); if ($s['running']) { if (PHP_OS_FAMILY === 'Windows') exec('taskkill /F /T /PID ' . (int)$s['pid'] . ' >NUL 2>&1'); else proc_terminate($proc); } proc_close($proc); }
     if (!$keep) $admin->exec("DROP DATABASE IF EXISTS `$dbName`");
@@ -48,7 +48,7 @@ $admin->exec("DROP DATABASE IF EXISTS `$dbName`"); $admin->exec("CREATE DATABASE
 $mig = $run([$php, 'database/migrate.php']);
 if (!str_contains($mig, '020_')) exit("Migrations failed:\n$mig\n");
 require_once $root . '/app/bootstrap.php';
-$pdo = new PDO("mysql:host=127.0.0.1;dbname=$dbName;charset=utf8mb4", $dbUser, $dbPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
+$pdo = new PDO("mysql:host=127.0.0.1;port=" . (int)(getenv('DB_PORT') ?: 3306) . ";dbname=$dbName;charset=utf8mb4", $dbUser, $dbPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
 $one = function (string $sql, array $a = []) use ($pdo) { $s = $pdo->prepare($sql); $s->execute($a); return $s->fetchColumn(); };
 $all = function (string $sql, array $a = []) use ($pdo) { $s = $pdo->prepare($sql); $s->execute($a); return $s->fetchAll(); };
 $exec = function (string $sql, array $a = []) use ($pdo) { $pdo->prepare($sql)->execute($a); return (int)$pdo->lastInsertId(); };
@@ -231,6 +231,6 @@ $sj = shell_exec('"C:/Program Files/nodejs/node.exe" ' . escapeshellarg($root . 
 t(str_contains((string)$sj, 'PASS'), 'indicator logic (live / paused / stale / wait, text, number mapping): ' . trim((string)$sj));
 $git = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' status --porcelain -- ' . $a));
 g('Scope of this change');
-t(protected_changed($root, 'app/Services/ConversationService.php app/Controllers/N8nController.php app/Services/WebhookService.php public/webhooks') === '' && n8n_change_is_approved($root) && !preg_match('/\\S+\\s+database\\/migrations\\/(?!(?:(?:02[789]|03[0-6])_|037_handover_phase1\\.php|038_password_reset_tracking\\.php))/', migration_changes($root)), 'no protected file and no migration (other than the new 027 / 028) was changed');
+t(protected_changed($root, 'app/Services/ConversationService.php app/Controllers/N8nController.php app/Services/WebhookService.php public/webhooks') === '' && n8n_change_is_approved($root) && !preg_match('/\\S+\\s+database\\/migrations\\/(?!(?:(?:02[789]|03[0-6])_|037_handover_phase1\\.php|038_password_reset_tracking\\.php|039_n8n_callback_replays\\.php))/', migration_changes($root)), 'no protected file and no migration (other than the new 027 / 028) was changed');
 echo "\n" . ($fail === 0 ? 'PASS' : 'FAIL') . ": $pass checks passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);
