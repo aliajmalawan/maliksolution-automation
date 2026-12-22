@@ -1,0 +1,18 @@
+{
+  "contract_version": 1,
+  "event_id": "stage-evt-par01",
+  "event_type": "ai.task.created",
+  "occurred_at": "2026-12-22T12:00:00+05:00",
+  "task": {
+    "id": "stage-task-1",
+    "external_id": "stage-task-1",
+    "title": "Staging test",
+    "instruction": "Synthetic test only: summarise in two lines the refund policy of a fictional school software.",
+    "input_type": "text",
+    "run": 1
+  },
+  "agent": { "slug": "nora-ai-csr", "name": "Nora AI", "department": "Customer Support" },
+  "routing": { "method": "selected", "reason": "Chosen by the administrator." },
+  "requested_by": { "id": 0, "name": "Staging test" },
+  "report": { "url": "https://inbox.maliksolution.com/api/n8n/agent-task", "header": "X-Awan-Signature" }
+}

@@ -15,3 +15,5 @@
 
 # n8n builds made from a real export (phone numbers, internal prompts) — never commit
 docs/n8n/*_integrated.json
+# live n8n workflow backups (phone numbers, internal prompts) — never commit
+/storage/n8n-backups/
