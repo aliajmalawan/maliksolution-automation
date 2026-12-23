@@ -38,14 +38,28 @@ class N8nController
 
     public function agentTask(): void
     {
-        $in = $this->authenticatedJson('api/n8n/agent-task');
-        [$code, $body] = AiAgentService::handleApi($in);
+        $in = $this->authenticatedJson('api/n8n/agent-task', true);
+        $deny = \App\Services\NoraTaskAuth::refusal($in, $_SERVER['HTTP_X_AWAN_SIGNATURE'] ?? null);   // Nora has her own secret (N8N_NORA_TASK_SECRET); the shared one never acts for her
+        if ($deny !== null) {
+            log_error('n8n api/n8n/agent-task rejected: ' . $deny[1]['reason']);
+            ApiLogService::record('in', 'POST', 'api/n8n/agent-task', $deny[0], null, (string)$deny[1]['error']);
+            json_out($deny[1], $deny[0]);
+        }
+        $cb = \App\Services\AiTaskCallbackAuth::gate($in, $_SERVER);   // extra HMAC layer for nora-ai-csr task callbacks only (N8N_AI_TASKS_CALLBACK_HMAC, default off)
+        if ($cb['respond'] !== null) {
+            [$rc, $rb] = $cb['respond'];
+            ApiLogService::record('in', 'POST', 'api/n8n/agent-task', $rc, null, $rc >= 400 ? (string)($rb['error'] ?? '') : null);
+            json_out($rb, $rc);
+        }
+        try { [$code, $body] = AiAgentService::handleApi($in); }
+        catch (\Throwable $e) { \App\Services\AiTaskCallbackAuth::finish($cb['claim'], 500); throw $e; }
+        \App\Services\AiTaskCallbackAuth::finish($cb['claim'], $code);
         ApiLogService::record('in', 'POST', 'api/n8n/agent-task', $code, null, $code >= 400 ? (string)($body['error'] ?? '') : null);
         json_out($body, $code);
     }
 
     /** Shared guard: configured secret, size limit, X-Awan-Signature, JSON object body. */
-    private function authenticatedJson(string $endpoint): array
+    private function authenticatedJson(string $endpoint, bool $allowNora = false): array
     {
         if (strlen(N8nService::secret()) < 16) {
             json_out(['ok' => false, 'error' => 'n8n integration is not configured on this server'], 503);
@@ -55,7 +69,7 @@ class N8nController
         if (strlen($raw) > self::MAX_BODY) json_out(['ok' => false, 'error' => 'Payload too large'], 413);
 
         $sig = $_SERVER['HTTP_X_AWAN_SIGNATURE'] ?? null;
-        if (!N8nService::verify($sig)) {
+        if (!N8nService::verify($sig) && !($allowNora && \App\Services\NoraTaskAuth::verify($sig))) {
             if (!rate_limit('n8n-bad:' . client_ip(), 30, 60, $wait)) too_many_requests($wait); // hammering with bad signatures
             log_error("n8n $endpoint rejected: invalid or missing X-Awan-Signature");
             ApiLogService::record('in', 'POST', $endpoint, 401, null, 'Rejected: invalid or missing X-Awan-Signature');

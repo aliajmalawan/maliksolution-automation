@@ -147,6 +147,8 @@ class IntegrationController
             if (!$p || empty($p['host']) || !in_array($p['scheme'] ?? '', $schemes, true) || isset($p['user']) || isset($p['pass']) || isset($p['query']) || isset($p['fragment'])
                 || preg_match('/\s/', $value) || strlen($value) > 300) $fail("$name must be an https:// address without user name, password or query string.");
             if (str_contains($value, '/webhook-test')) $fail("$name: use the Production URL, not the test URL.");
+            if (in_array($field, ['webhook_url', 'ai_tasks_url'], true) && \App\Services\AiTaskCommandService::isNoraEndpoint($value))
+                $fail("$name: that is Nora AI's own webhook (N8N_NORA_TASKS_WEBHOOK_URL, set in the server .env only). Use a different workflow here.");
         } elseif (!preg_match($field === 'secret' ? '/^[\x21-\x7E]{16,255}$/' : '/^[\x21-\x7E]{16,2000}$/', $value)) {
             $fail("$name: at least 16 characters, without spaces.");
         }

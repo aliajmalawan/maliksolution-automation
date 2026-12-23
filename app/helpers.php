@@ -324,7 +324,7 @@ function redact_secrets(string $s): string {
         catch (\Throwable) {}
         $busy = false;
     }
-    foreach (['APP_KEY', 'META_APP_SECRET', 'WEBHOOK_VERIFY_TOKEN', 'DB_PASS', 'N8N_WEBHOOK_SECRET', 'N8N_API_KEY', 'ANTHROPIC_API_KEY', 'CLAUDE_API_KEY', 'OPENAI_API_KEY'] as $k) {
+    foreach (['APP_KEY', 'META_APP_SECRET', 'WEBHOOK_VERIFY_TOKEN', 'DB_PASS', 'N8N_WEBHOOK_SECRET', 'N8N_NORA_TASK_SECRET', 'N8N_NORA_DELIVERY_TOKEN', 'N8N_AI_TASKS_HMAC_KEY', 'N8N_API_KEY', 'ANTHROPIC_API_KEY', 'CLAUDE_API_KEY', 'OPENAI_API_KEY'] as $k) {
         $v = (string)env($k, '');
         if (strlen($v) >= 6) $s = str_replace($v, '[redacted]', $s);
     }

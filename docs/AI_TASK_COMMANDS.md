@@ -91,7 +91,7 @@ Order of decisions:
 ## 4. n8n contract (version 1)
 
 PHP → n8n: `POST N8N_AI_TASKS_WEBHOOK_URL`, headers `X-Awan-Event-Id` (stable per run: n8n can de-duplicate), `X-Awan-Event-Type: ai.task.created`,
-`X-Awan-Timestamp`, `X-Awan-Attempt`, and `X-Awan-Signature: <N8N_WEBHOOK_SECRET>` (same Header Auth style as the Master workflow).
+`X-Awan-Timestamp`, `X-Awan-Attempt`, and `X-Awan-Signature: <N8N_WEBHOOK_SECRET>` (same Header Auth style as the Master workflow). Nora AI is the exception: her own webhook gets `X-Awan-Delivery-Token` instead and never the shared secret, see `docs/NORA_AI_TASKS.md` §3.
 
 ```json
 { "contract_version": 1, "event_id": "…", "event_type": "ai.task.created", "occurred_at": "…",
