@@ -2797,7 +2797,7 @@ $test(50, 'AI Employees UX: task search + filters, agent search + status filters
 
     // agent search + filters on the dashboard
     t_ok(str_contains($dash, 'id="aiAgentQ"') && str_contains($dash, 'id="aiAgentDept"') && str_contains($dash, 'data-agent-state="planned"') && str_contains($dash, 'data-agent-card data-state="') && str_contains($dash, 'No AI employee matches'), 'the dashboard can search AI employees and filter them by status and department');
-    t_ok(preg_match('~data-agent-card data-state="planned" data-dept="Social Media"~', $dash) === 1 && str_contains($dash, '/ai-employees/tasks"'), 'each card carries its state and department; the dashboard links to the full task search');
+    t_ok(preg_match('~data-agent-card data-state="planned"[^>]*\sdata-dept="Social Media"~', $dash) === 1 && str_contains($dash, '/ai-employees/tasks"'), 'each card carries its state and department; the dashboard links to the full task search');
 
     // agent page: task history with search
     $v = $app->get('/ai-employees/view?id=' . $des . '&q=UXQ')['body'];
