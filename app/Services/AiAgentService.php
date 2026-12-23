@@ -205,10 +205,12 @@ final class AiAgentService
     // ------------------------------------------------------------------ tasks
     /**
      * Create or update a task, keyed by (agent, external_id). Status only moves forward from a finished state when explicitly re-opened.
+     * A completed task is terminal here: an update that would give it another status changes nothing and sets $blocked (only the administrator's Retry re-opens a task).
      * @return int task id
      */
-    public static function upsertTask(int $agentId, array $t): int
+    public static function upsertTask(int $agentId, array $t, ?bool &$blocked = null): int
     {
+        $blocked = false;
         $pdo = db();
         $ext = isset($t['external_id']) && $t['external_id'] !== '' ? mb_substr((string)$t['external_id'], 0, 100) : null;
         $status = in_array($t['status'] ?? '', self::STATUSES, true) ? $t['status'] : 'queued';
@@ -232,15 +234,14 @@ final class AiAgentService
             return $id;
         }
 
-        $sets = ['updated_at=NOW()']; $args = [];
-        if (!empty($t['refs'])) self::addRefs((int)$cur['id'], $t['refs']);
+        $sets = ['updated_at=NOW()']; $args = []; $events = [];   // references and events are written only after the update went through
         foreach (['title' => 200, 'kind' => 40] as $k => $max) if (isset($t[$k]) && trim((string)$t[$k]) !== '') { $sets[] = "$k=?"; $args[] = mb_substr(redact_secrets(trim((string)$t[$k])), 0, $max); }
         if (isset($t['input'])) { $sets[] = 'input_summary=?'; $args[] = mb_substr(redact_secrets((string)$t['input']), 0, 1000); }
         if (isset($t['output'])) {
             $t['output'] = redact_secrets((string)$t['output']);
             $sets[] = 'output=?'; $args[] = mb_substr((string)$t['output'], 0, 20000);
             if ((string)$t['output'] !== (string)$cur['output'] && empty($t['no_response_event'])) // a new result from the agent
-                self::event($agentId, (int)$cur['id'], 'Generated a response for “' . mb_substr((string)$cur['title'], 0, 120) . '”: ' . mb_strimwidth(preg_replace('/\s+/', ' ', (string)$t['output']), 0, 160, '…'), 'response', null, $cur['status']);
+                $events[] = ['Generated a response for “' . mb_substr((string)$cur['title'], 0, 120) . '”: ' . mb_strimwidth(preg_replace('/\s+/', ' ', (string)$t['output']), 0, 160, '…'), 'response', $cur['status']];
         }
         if (isset($t['error'])) { $sets[] = 'error=?'; $args[] = mb_substr(redact_secrets((string)$t['error']), 0, 500); }
         if (isset($t['conversation_id'])) { $sets[] = 'conversation_id=?'; $args[] = (int)$t['conversation_id'] ?: null; }
@@ -252,10 +253,18 @@ final class AiAgentService
             else { $sets[] = 'finished_at=NULL'; }
             if ($status === 'needs_approval') { $sets[] = 'decision=NULL'; $sets[] = 'decided_at=NULL'; $sets[] = 'decided_by=NULL'; }
             [$k, $m] = self::eventFor($status, (string)($t['title'] ?? $cur['title']), false, $t['error'] ?? null);
-            self::event($agentId, (int)$cur['id'], $t['note'] ?? $m, $k, null, $status);
+            $events[] = [$t['note'] ?? $m, $k, $status];
         }
         $args[] = $cur['id'];
-        $pdo->prepare('UPDATE ai_agent_tasks SET ' . implode(',', $sets) . ' WHERE id=?')->execute($args);
+        $guard = isset($t['status']) && $status !== 'completed';   // decided by the database at write time, so a completion that lands after the SELECT above still wins
+        $u = $pdo->prepare('UPDATE ai_agent_tasks SET ' . implode(',', $sets) . ' WHERE id=?' . ($guard ? " AND status <> 'completed'" : ''));
+        $u->execute($args);
+        if ($guard && $u->rowCount() === 0) {   // 0 rows: refused by the guard, or nothing differed within the same second
+            $st = $pdo->prepare('SELECT status FROM ai_agent_tasks WHERE id=? FOR UPDATE'); $st->execute([$cur['id']]);
+            if ($st->fetchColumn() === 'completed') { $blocked = true; return (int)$cur['id']; }
+        }
+        if (!empty($t['refs'])) self::addRefs((int)$cur['id'], $t['refs']);
+        foreach ($events as [$msg, $kind, $st]) self::event($agentId, (int)$cur['id'], $msg, $kind, null, $st);
         self::touch($agentId);
         return (int)$cur['id'];
     }
@@ -335,6 +344,7 @@ final class AiAgentService
     /** POST the decision to the agent's n8n webhook. Best effort; the decision is stored either way and n8n can also poll it. */
     private static function callback(array $t, string $decision, ?string $note, string $by): string
     {
+        if (AiTaskCallbackAuth::isNora(['agent' => $t['slug']])) return 'not sent: this webhook would receive the shared secret, which Nora AI must not see (n8n reads the decision with action "get")';
         try { self::assertCallbackHost((string)$t['callback_url']); } catch (\InvalidArgumentException $e) { return 'not sent: ' . $e->getMessage(); }
         $body = json_encode(['event_type' => 'ai_task.decision', 'agent' => $t['slug'], 'task_id' => (int)$t['id'], 'external_id' => $t['external_id'],
             'title' => $t['title'], 'decision' => $decision, 'note' => $note, 'decided_by' => $by, 'output' => $t['output'], 'occurred_at' => date('c')], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
@@ -480,6 +490,8 @@ final class AiAgentService
         $st = db()->prepare('SELECT id,output,status FROM ai_agent_tasks WHERE agent_id=? AND external_id=?'); $st->execute([$aid, $ext]);
         $prior = $st->fetch();
         $exists = (bool)$prior;
+        $alreadyCompleted = [409, ['ok' => false, 'error' => 'Task already completed.', 'reason' => 'already_completed']];
+        if ($prior && $prior['status'] === 'completed' && $status !== 'completed') return $alreadyCompleted;
         $cmd = $ext !== '' ? AiTaskCommandService::byUuid($ext) : null; // a task submitted from the Command Center: stricter rules, see below
         if ($cmd) {
             if ($cmd['status'] === 'cancelled') return [409, ['ok' => false, 'error' => 'This task was cancelled by an administrator. Stop the run.', 'reason' => 'cancelled']];
@@ -520,7 +532,8 @@ final class AiAgentService
             'input' => is_scalar($in['input'] ?? null) ? (string)$in['input'] : null, 'output' => is_scalar($out) ? (string)$out : null,
             'error' => is_scalar($in['error'] ?? null) ? (string)$in['error'] : null, 'parent_task_id' => $parent['id'] ?? null,
             'duration_ms' => isset($in['duration_ms']) ? (int)$in['duration_ms'] : null,
-        ], fn($v) => $v !== null));
+        ], fn($v) => $v !== null), $blocked);
+        if ($blocked) return $alreadyCompleted;   // completed by a concurrent callback after the check above
         if ($cmd) { AiTaskCommandService::noteReported($cmd); if (!$cmd['agent_id']) AiTaskCommandService::adopt($cmd, $agent); }
         if ($parent && !$exists) self::event((int)$parent['agent']['id'], $parent['id'], $parent['agent']['name'] . ' handed “' . mb_substr($title, 0, 120) . '” to ' . $agent['name'], 'handoff', $aid);
         return [200, ['ok' => true, 'task_id' => $id, 'created' => !$exists]];

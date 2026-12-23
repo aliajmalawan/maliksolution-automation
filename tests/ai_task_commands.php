@@ -28,7 +28,7 @@ $env = array_merge(getenv(), [
     'APP_ENV' => 'testing', 'APP_URL' => "http://127.0.0.1:$PA", 'APP_KEY' => $APPKEY, 'APP_DEBUG' => 'false', 'FORCE_HTTPS' => 'false', 'TRUSTED_PROXIES' => '',
     'DB_HOST' => '127.0.0.1', 'DB_PORT' => getenv('DB_PORT') ?: '3306', 'DB_NAME' => $dbName, 'DB_USER' => $dbUser, 'DB_PASS' => $dbPass,
     'META_APP_SECRET' => $APPSECRET, 'WEBHOOK_VERIFY_TOKEN' => $VERIFY, 'META_APP_ID' => '', 'GRAPH_API_BASE' => "http://127.0.0.1:$PM", 'MOCK_STATE' => $tmp . '/mock',
-    'N8N_WEBHOOK_URL' => 'https://n8n.example.test/webhook/awan-inbox-csr-events', 'N8N_AI_TASKS_WEBHOOK_URL' => "http://127.0.0.1:$PN/ai-tasks", 'N8N_WEBHOOK_SECRET' => 'test-secret-' . bin2hex(random_bytes(8)), 'N8N_AI_TASKS_HMAC_KEY' => 'test-hmac-key-' . bin2hex(random_bytes(20)), 'N8N_API_URL' => '', 'N8N_API_KEY' => '', 'SETUP_KEY' => '',
+    'N8N_WEBHOOK_URL' => 'https://n8n.example.test/webhook/awan-inbox-csr-events', 'N8N_AI_TASKS_WEBHOOK_URL' => "http://127.0.0.1:$PN/ai-tasks", 'N8N_NORA_TASKS_WEBHOOK_URL' => "http://127.0.0.1:$PN/nora-tasks", 'N8N_NORA_TASK_SECRET' => 'test-nora-secret-' . bin2hex(random_bytes(20)), 'N8N_NORA_DELIVERY_TOKEN' => 'test-nora-delivery-' . bin2hex(random_bytes(20)), 'N8N_WEBHOOK_SECRET' => 'test-secret-' . bin2hex(random_bytes(8)), 'N8N_AI_TASKS_HMAC_KEY' => 'test-hmac-key-' . bin2hex(random_bytes(20)), 'N8N_API_URL' => '', 'N8N_API_KEY' => '', 'SETUP_KEY' => '',
 ]);
 foreach ($env as $k => $v) putenv("$k=$v");
 $php = PHP_BINARY; $procs = [];
@@ -114,7 +114,9 @@ $post = function (string $who, array $fields, ?array $file = null, bool $csrf = 
     $body = (string)curl_exec($ch); $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE); curl_close($ch);
     return ['code' => $code, 'body' => $body, 'json' => json_decode($body, true)];
 };
-$report = fn(array $b, ?string $sig = null) => http('POST', "$APP/api/n8n/agent-task", ['json' => $b, 'headers' => ['X-Awan-Signature: ' . ($sig ?? $SECRET)]]);
+$NSECRET = (string)$env['N8N_NORA_TASK_SECRET'];
+$secretFor = fn(array $b) => strtolower(trim((string)($b['agent'] ?? ''))) === 'nora-ai-csr' ? $NSECRET : $SECRET;   // Nora AI has her own credential
+$report = fn(array $b, ?string $sig = null) => http('POST', "$APP/api/n8n/agent-task", ['json' => $b, 'headers' => ['X-Awan-Signature: ' . ($sig ?? $secretFor($b))]]);
 $cmdRow = fn(string $uuid) => $all('SELECT * FROM ai_task_requests WHERE command_uuid=?', [$uuid])[0] ?? null;
 $listed = function (string $uuid) use ($web) { foreach (($web('adm', 'GET', '/ai-employees/commands?limit=50')['json']['commands'] ?? []) as $c) if ($c['uuid'] === $uuid) return $c; return null; };
 $mkAgent = fn(string $slug, string $name, string $role, string $dept, string $status = 'active') => $exec("INSERT INTO ai_agents (slug,name,role,department,description,platform,status,sort,last_seen_at,created_at) VALUES (?,?,?,?,?,'n8n',?,500,NOW(),NOW())", [$slug, $name, $role, $dept, $role, $status]);
@@ -652,9 +654,9 @@ $nodeSign = function (array $items, string $ts) use ($CBK, $root): ?array {
     $o = stream_get_contents($pp[1]); stream_get_contents($pp[2]); proc_close($p);
     return json_decode($o, true);
 };
-$cbSend = function (int $port, array $body, array $hdr = [], ?string $shared = null) use ($SECRET, $pdo): array {
+$cbSend = function (int $port, array $body, array $hdr = [], ?string $shared = null) use ($secretFor, $pdo): array {
     $pdo->exec("DELETE FROM rate_limits WHERE bucket LIKE 'n8n-cb-bad:%'");   // the 401 limiter (30/min per IP) is not what these checks are about
-    $h = ['X-Awan-Signature: ' . ($shared ?? $SECRET)];
+    $h = ['X-Awan-Signature: ' . ($shared ?? $secretFor($body))];
     foreach ($hdr as $k => $v) $h[] = $v === '' ? "$k;" : "$k: $v";
     return http('POST', "http://127.0.0.1:$port/api/n8n/agent-task", ['raw' => json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), 'headers' => $h]);
 };
@@ -880,6 +882,175 @@ $leak = false; foreach ($needles as $n) if ($n !== '' && str_contains($blob, $n)
 t(!$leak, 'neither the HMAC key nor any signature appears in server output, application logs, API logs, events or the replay store');
 [$b, $h] = $mut(function (&$b, &$h) { $b['output'] .= 'z'; }); $r = $cbSend($P_OPT, $b, $h);
 t(!str_contains($r['body'], $CBK) && !str_contains($r['body'], $base['headers']['X-Awan-Callback-Signature']) && !str_contains($r['body'], 'Original output'), 'error responses never echo the key, the signature or the callback output');
+
+g('Nora AI own credential (N8N_NORA_TASK_SECRET)');
+$HMACKEY = (string)$env['N8N_AI_TASKS_HMAC_KEY'];
+$raw = fn(int $port, string $path, array $b, ?string $sig) => http('POST', "http://127.0.0.1:$port$path", ['raw' => json_encode($b), 'headers' => $sig === null ? [] : ['X-Awan-Signature: ' . $sig]]);
+$clr = fn() => $pdo->exec("DELETE FROM rate_limits WHERE bucket LIKE 'n8n-%bad:%'");
+$P_NOSEC = 8345; $P_SAME = 8346; $P_SHORT = 8347; $P_HKEY = 8348;
+$cbServer($P_NOSEC, ['N8N_NORA_TASK_SECRET' => '']); $cbServer($P_SAME, ['N8N_NORA_TASK_SECRET' => $SECRET . str_repeat('x', 20), 'N8N_WEBHOOK_SECRET' => $SECRET . str_repeat('x', 20)]);
+$cbServer($P_SHORT, ['N8N_NORA_TASK_SECRET' => 'only-twenty-chars-xx']); $cbServer($P_HKEY, ['N8N_NORA_TASK_SECRET' => $HMACKEY]);
+$na = $mkNora('Credential check A'); $sa = (string)($post('adm', ['instruction' => 'Credential check, another employee', 'agent_id' => $SALES])['json']['command']['uuid'] ?? '');
+$api = '/api/n8n/agent-task';
+$r = $raw($PA, $api, ['agent' => 'nora-ai-csr', 'external_id' => $na, 'status' => 'running'], $SECRET);
+t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'nora_auth_required' && ($listed($na)['status'] ?? '') === 'queued', 'the shared secret cannot act for Nora (401 nora_auth_required, task untouched)');
+$ok = true;
+foreach (['get', 'log', 'heartbeat', 'health'] as $act) $ok = $ok && $raw($PA, $api, ['agent' => 'nora-ai-csr', 'action' => $act, 'external_id' => $na, 'message' => 'x'], $SECRET)['code'] === 401;
+t($ok, '…for get, log, heartbeat and health either');
+$ok = true;
+foreach (['NORA-AI-CSR', ' nora-ai-csr ', "nora-ai-csr\t", 'Nora-Ai-Csr', 'nóra-ai-csr'] as $v) $ok = $ok && in_array($raw($PA, $api, ['agent' => $v, 'external_id' => $na, 'status' => 'running'], $SECRET)['code'], [401], true);
+t($ok && ($listed($na)['status'] ?? '') === 'queued', 'spelling variants of the slug (case, spaces, accent) cannot be used to dodge the check');
+$r = $raw($PA, $api, ['agent' => 'nora-ai-csr', 'external_id' => $na, 'status' => 'running'], $NSECRET);
+t($r['code'] === 200 && ($listed($na)['status'] ?? '') === 'running', 'the Nora secret is accepted for Nora');
+$clr(); $r1 = $raw($PA, $api, ['agent' => 'nora-ai-csr', 'external_id' => $na, 'status' => 'running'], null); $r2 = $raw($PA, $api, ['agent' => 'nora-ai-csr', 'external_id' => $na, 'status' => 'running'], $NSECRET . 'x');
+t($r1['code'] === 401 && $r2['code'] === 401 && ($r2['json']['error'] ?? '') === 'Invalid signature', 'a missing or wrong secret → 401 as before');
+$ok = true;
+foreach (['fx-sales', 'hira-csr-agent', 'whatsapp-ai', 'does-not-exist', ''] as $v) { $x = $raw($PA, $api, ['agent' => $v, 'external_id' => $sa, 'status' => 'running', 'title' => 'x'], $NSECRET); $ok = $ok && $x['code'] === 403 && ($x['json']['reason'] ?? '') === 'agent_not_allowed_for_credential'; }
+$x = $raw($PA, $api, ['external_id' => $sa, 'status' => 'running'], $NSECRET); $y = $raw($PA, $api, ['agent' => ['nora-ai-csr'], 'external_id' => $sa], $NSECRET);
+t($ok && $x['code'] === 403 && $y['code'] === 403 && ($listed($sa)['status'] ?? '') === 'queued', 'the Nora secret is refused for every other agent, an unknown one, none, or a non-text value (403), nothing is changed');
+$clr(); $msgs = (int)$one('SELECT COUNT(*) FROM messages');
+$r1 = $raw($PA, '/api/n8n/reply', ['agent' => 'nora-ai-csr', 'reply_id' => 'nora-reply-1', 'conversation_id' => 1, 'contact_id' => 1, 'channel_id' => 1, 'phone' => '923001234567', 'text' => 'x'], $NSECRET);
+$r2 = $raw($PA, '/api/n8n/action', ['agent' => 'nora-ai-csr', 'action' => 'list_actions'], $NSECRET);
+t($r1['code'] === 401 && $r2['code'] === 401 && (int)$one('SELECT COUNT(*) FROM messages') === $msgs, 'the Nora secret is refused by /api/n8n/reply and /api/n8n/action');
+t($raw($PA, '/api/n8n/action', ['action' => 'list_actions'], $SECRET)['code'] === 200 && $raw($PA, '/api/n8n/reply', [], $SECRET)['code'] === 422, 'the shared secret still works on /api/n8n/reply and /api/n8n/action');
+t($raw($PA, $api, ['agent' => 'fx-sales', 'external_id' => $sa, 'status' => 'running'], $SECRET)['code'] === 200 && $raw($PA, $api, ['agent' => 'hira-csr-agent', 'action' => 'heartbeat'], $SECRET)['code'] === 200, 'the shared secret still works for every other agent, Hira included');
+$clr(); $b = ['agent' => 'nora-ai-csr', 'external_id' => $na, 'status' => 'running'];
+$r = $raw($P_NOSEC, $api, $b, $SECRET); t($r['code'] === 503 && ($r['json']['reason'] ?? '') === 'nora_auth_not_configured', 'Nora secret not set: nobody can act for Nora, no fallback to the shared secret (503)');
+t($raw($P_NOSEC, $api, $b, '')['code'] === 401 && $raw($P_NOSEC, $api, ['agent' => 'hira-csr-agent', 'action' => 'heartbeat'], $SECRET)['code'] === 200, '…an empty secret never matches, and other agents are unaffected');
+$r = $raw($P_SAME, $api, $b, $SECRET . str_repeat('x', 20)); t($r['code'] === 503, 'Nora secret equal to the shared secret: refused (503), not treated as one credential');
+t($raw($P_SHORT, $api, $b, 'only-twenty-chars-xx')['code'] === 401 && $raw($P_HKEY, $api, $b, $HMACKEY)['code'] === 401, 'a short Nora secret, or one equal to the HMAC key, is never accepted');
+$clr(); $r = $raw($P_REQ, $api, $b, $NSECRET); t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'missing_signature', 'the callback HMAC stays an independent second check: required mode still demands it with the right Nora secret');
+$sx = $one1(['kind' => 'running', 'external_id' => $na, 'event_id' => $ev()], (string)time());
+$r1 = $cbSend($P_REQ, $sx['body'], $sx['headers'], $SECRET); $r2 = $cbSend($P_REQ, $sx['body'], $sx['headers']);
+t($r1['code'] === 401 && ($r1['json']['reason'] ?? '') === 'nora_auth_required' && $r2['code'] === 200 && empty($r2['json']['duplicate']), '…and a valid HMAC does not replace the Nora secret (refused before the replay store is touched)');
+$blob = json_encode($all('SELECT * FROM api_logs')) . json_encode($all('SELECT message FROM ai_agent_events')) . (string)@file_get_contents("$tmp/app.out") . (string)@file_get_contents("$tmp/app.out.err"); foreach (glob("$root/storage/logs/app-*.log") ?: [] as $lf) $blob .= (string)file_get_contents($lf);
+t(!str_contains($blob, $NSECRET), 'the Nora secret appears in no log, event or server output');
+
+g('Nora AI dispatch isolation (N8N_NORA_TASKS_WEBHOOK_URL)');
+$n8n('reset'); $log = fn(string $uuid) => array_values(array_filter($n8n('log') ?: [], fn($d) => ($d['body']['task']['id'] ?? '') === $uuid));
+$cfgN = function (array $over, bool $nora) use ($php, $root, $env): array { $p = proc_open([$php, '-r', 'require "app/bootstrap.php"; echo json_encode(App\Services\AiTaskCommandService::config(' . ($nora ? 'true' : 'false') . '));'], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp, $root, array_merge($env, $over)); $o = stream_get_contents($pp[1]); proc_close($p); return json_decode($o, true) ?: []; };
+$cronWith = function (array $over) use ($php, $root, $env): void { $p = proc_open([$php, 'cron/process_webhooks.php'], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp, $root, array_merge($env, $over)); stream_get_contents($pp[1]); stream_get_contents($pp[2]); proc_close($p); };
+$n1 = $mkNora('Isolation Nora'); $s1 = (string)($post('adm', ['instruction' => 'Isolation other', 'agent_id' => $SALES])['json']['command']['uuid'] ?? '');
+t(array_column($log($n1), 'path') === ['/nora-tasks'] && array_column($log($s1), 'path') === ['/ai-tasks'], "Nora's task goes to her own webhook only, another employee's to the existing one only");
+$u0 = $env['N8N_AI_TASKS_WEBHOOK_URL']; $u1 = $env['N8N_NORA_TASKS_WEBHOOK_URL'];
+t($cfgN(['N8N_NORA_TASKS_WEBHOOK_URL' => ''], true)[0] === 'missing' && $cfgN(['N8N_NORA_TASKS_WEBHOOK_URL' => ''], false)[0] === 'ok', 'without her webhook only Nora waits; the existing webhook keeps working for the others');
+t($cfgN(['N8N_AI_TASKS_WEBHOOK_URL' => ''], true)[0] === 'ok' && $cfgN(['N8N_AI_TASKS_WEBHOOK_URL' => ''], false)[0] === 'missing', "with only Nora's webhook set nobody else becomes sendable");
+$ok = true; foreach ([$u1, $u1 . '/', $u1 . '?x=1', str_replace('/nora-tasks', '/nora%2Dtasks', $u1)] as $same) $ok = $ok && $cfgN(['N8N_AI_TASKS_WEBHOOK_URL' => $same], true)[0] === 'unsafe' && $cfgN(['N8N_AI_TASKS_WEBHOOK_URL' => $same], false)[0] === 'unsafe';
+t($ok, "the same webhook for both (also with a slash, a query or encoding) is refused in both directions: no other employee can reach Nora's");
+t($cfgN(['N8N_NORA_TASKS_WEBHOOK_URL' => 'https://other.example.test/webhook/awan-inbox-csr-events'], true)[0] === 'unsafe' && $cfgN(['N8N_NORA_TASKS_WEBHOOK_URL' => 'http://n8n.example.test/webhook/x', 'APP_ENV' => 'production'], true)[0] === 'unsafe', 'the Master webhook and plain http are refused for Nora too');
+$queue = fn(string $uuid) => $pdo->exec("UPDATE ai_task_requests SET status='queued', dispatch_status='pending', dispatch_attempts=0, next_attempt_at=NOW() - INTERVAL 1 SECOND WHERE command_uuid=" . $pdo->quote($uuid));
+$n8n('reset'); $queue($n1); $queue($s1); $cronWith(['N8N_NORA_TASKS_WEBHOOK_URL' => '']);
+t(!$log($n1) && $cmdRow($n1)['dispatch_status'] === 'not_configured' && count($log($s1)) === 1, "cron without Nora's webhook: her task waits (no fallback), the other one is sent");
+
+// paused
+$n8n('reset'); $queue($n1); $queue($s1); $pdo->exec("UPDATE ai_agents SET status='paused' WHERE id=$NORA"); $before = $cmdRow($n1); $cron();
+$after = $cmdRow($n1);
+t(!$log($n1) && $after['status'] === 'queued' && $after['dispatch_status'] === 'pending' && (int)$after['dispatch_attempts'] === 0 && count($log($s1)) === 1, 'Nora paused: her queued task is not sent, not cancelled and uses no attempt; the other employee is served');
+t(\App\Services\AiTaskCommandService::dispatchOne((int)$after['id']) === false && !$log($n1), 'dispatchOne() itself refuses, not only the queue query');
+t(str_starts_with((string)($listed($n1)['info'] ?? ''), 'On hold'), 'the Command Center says why it waits');
+$n8n('reset'); $queue($s1); $ids = []; for ($i = 0; $i < 25; $i++) $ids[] = $exec("INSERT INTO ai_task_requests (command_uuid,user_id,instruction,input_type,agent_id,department,status,dispatch_status,next_attempt_at,created_at) VALUES (UUID(),?,?,'text',?,'Customer Support','queued','pending',NOW() - INTERVAL 1 HOUR,NOW())", [$U['adm'], "held $i", $NORA]);
+$low = min($ids); $pdo->exec("UPDATE ai_task_requests SET id=id+100000 WHERE command_uuid=" . $pdo->quote($s1)); $cron();
+t(count($log($s1)) === 1, '25 held Nora tasks in front of the queue do not hold up another employee'); $pdo->exec('DELETE FROM ai_task_requests WHERE id IN (' . implode(',', $ids) . ')');
+$pdo->exec("UPDATE ai_agents SET status='active' WHERE id=$NORA"); $cron();
+t(count($log($n1)) === 1 && $log($n1)[0]['path'] === '/nora-tasks', 'active again: the held task is sent by the next cron run, once');
+
+// race: Nora is paused after the worker selected the task but before it claims it (the pause holds the row lock while the worker runs)
+$n8n('reset'); $queue($n1);
+$pdo->beginTransaction(); $pdo->exec("UPDATE ai_agents SET status='paused' WHERE id=$NORA");
+$p = proc_open([$php, 'cron/process_webhooks.php'], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp, $root, $env);
+$waited = false; for ($i = 0; $i < 60 && !$waited; $i++) { usleep(150000); $waited = (int)$admin->query("SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_state='LOCK WAIT'")->fetchColumn() > 0; }
+$pdo->commit(); stream_get_contents($pp[1]); stream_get_contents($pp[2]); proc_close($p);
+t($waited && !$log($n1) && $cmdRow($n1)['dispatch_status'] === 'pending', 'race: a pause that lands between selecting and claiming wins, nothing is sent');
+
+// decisions
+$decide = fn(string $who, int $id, string $d, string $note = '') => $web($who, 'POST', '/ai-employees/command/decide', ['id' => $id, 'decision' => $d, 'note' => $note]);
+$pdo->exec("UPDATE ai_agents SET status='active' WHERE id=$NORA"); $na2 = $mkNora('Isolation approval'); $report(['agent' => 'nora-ai-csr', 'external_id' => $na2, 'status' => 'needs_approval', 'output' => 'Draft']); $cid = (int)$cmdRow($na2)['id']; $n8n('reset');
+$pdo->exec("UPDATE ai_agents SET status='paused' WHERE id=$NORA"); $decide('root', $cid, 'approve', 'ok'); $cron();
+$ap = $all('SELECT * FROM ai_task_approvals WHERE command_id=? ORDER BY id DESC LIMIT 1', [$cid])[0] ?? [];
+t(!$log($na2) && ($ap['notify_status'] ?? '') === 'pending' && (int)$ap['notify_attempts'] === 0, 'Nora paused: an approval decision is stored but its notice is held');
+$pdo->exec("UPDATE ai_agents SET status='active' WHERE id=$NORA"); $cron();
+$d = $log($na2); t(count($d) === 1 && $d[0]['path'] === '/nora-tasks' && $d[0]['type'] === 'ai.task.decision', "active again: the decision goes to Nora's webhook only");
+$sa2 = $post('adm', ['instruction' => 'Isolation approval other', 'agent_id' => $SALES])['json']['command'] ?? []; $report(['agent' => 'fx-sales', 'external_id' => $sa2['uuid'], 'status' => 'needs_approval', 'output' => 'Draft']); $n8n('reset'); $decide('root', (int)$sa2['id'], 'approve', 'ok');
+t(array_column($log($sa2['uuid']), 'path') === ['/ai-tasks'], "another employee's decision still goes to the existing webhook");
+$pl = \App\Services\AiTaskCommandService::payload(['agent_id' => null, 'department' => 'Customer Support', 'requested_department' => null] + $cmdRow($s1)); $cand = array_column($pl['routing']['candidates'] ?? [], 'slug');
+t(!in_array('nora-ai-csr', $cand, true) && in_array('hira-csr-agent', $cand, true), 'an unassigned task on the shared webhook does not offer Nora to the orchestrator (Hira is still offered)');
+
+g('A completed task is terminal for callbacks');
+$done = function (string $agent, string $uuid) use ($report) { $report(['agent' => $agent, 'external_id' => $uuid, 'status' => 'running']); return $report(['agent' => $agent, 'external_id' => $uuid, 'status' => 'completed', 'output' => 'Final answer', 'execution_id' => 'ex-1']); };
+$want = '{"ok":false,"error":"Task already completed.","reason":"already_completed"}';
+$tk = fn(string $uuid) => $all('SELECT id,status,output,error,progress,finished_at FROM ai_agent_tasks WHERE external_id=?', [$uuid])[0] ?? [];
+$sd = (string)($post('adm', ['instruction' => 'Terminal other', 'agent_id' => $SALES])['json']['command']['uuid'] ?? ''); $nd1 = $mkNora('Terminal Nora');
+foreach (['nora-ai-csr' => $nd1, 'fx-sales' => $sd] as $ag => $uu) {
+    $done($ag, $uu); $t0 = $tk($uu); $ev0 = (int)$one('SELECT COUNT(*) FROM ai_agent_events WHERE task_id=?', [$t0['id']]); $rf0 = (int)$one('SELECT COUNT(*) FROM ai_agent_task_refs WHERE task_id=?', [$t0['id']]); $ok = $t0['status'] === 'completed';
+    foreach (['running', 'failed', 'needs_approval', 'queued', 'cancelled', null] as $st) { $x = $report(array_filter(['agent' => $ag, 'external_id' => $uu, 'status' => $st, 'output' => 'late', 'error' => 'late', 'execution_id' => 'ex-late'], fn($v) => $v !== null)); $ok = $ok && $x['code'] === 409 && $x['body'] === $want; }
+    t($ok && $tk($uu) === $t0 && ($listed($uu)['result'] ?? '') === 'Final answer', "$ag: running, failed, needs_approval, queued, cancelled or no status after completed → 409 already_completed, the task is unchanged");
+    t((int)$one('SELECT COUNT(*) FROM ai_agent_events WHERE task_id=?', [$t0['id']]) === $ev0 && (int)$one('SELECT COUNT(*) FROM ai_agent_task_refs WHERE task_id=?', [$t0['id']]) === $rf0, "$ag: a refused callback leaves no event or reference behind");
+}
+$r = $report(['agent' => 'nora-ai-csr', 'external_id' => $nd1, 'status' => 'completed', 'output' => 'Final answer', 'execution_id' => 'ex-1']); t($r['code'] === 200, 'repeating completed stays accepted (idempotent for n8n retries)');
+$nf = $mkNora('Late success'); $report(['agent' => 'nora-ai-csr', 'external_id' => $nf, 'status' => 'failed', 'error' => 'stuck']); $r = $done('nora-ai-csr', $nf); t($r['code'] === 200 && $tk($nf)['status'] === 'completed', 'failed → completed (a late success) stays possible');
+$stuck = $mkNora('Late recovery'); $done('nora-ai-csr', $stuck); $sx = $one1(['kind' => 'stuck', 'external_id' => $stuck, 'event_id' => '', 'error' => 'stopped'], (string)time()); $r = $cbSend($P_REQ, $sx['body'], $sx['headers']);
+t($r['code'] === 409 && $r['body'] === $want && $tk($stuck)['status'] === 'completed', 'a signed "Report Stuck Failed" arriving after completion is refused');
+
+// races: the late callback has already read "running" when the completion commits (row lock held while it runs)  (INNODB_TRX is cached for 100 ms, so it is polled more slowly than that)
+$race = function (string $uuid, callable $late) use ($pdo, $admin, $tk) {
+    $id = (int)$tk($uuid)['id']; $pdo->beginTransaction(); $pdo->exec("UPDATE ai_agent_tasks SET status='completed', output='Raced answer', finished_at=NOW() WHERE id=$id");
+    $h = $late(); $w = false; for ($i = 0; $i < 60 && !$w; $i++) { $h['tick'](); usleep(150000); $w = (int)$admin->query("SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_state='LOCK WAIT'")->fetchColumn() > 0; }
+    $pdo->commit(); return [$w, $h['end']()];
+};
+$async = function (array $b) use ($APP, $secretFor) { return function () use ($b, $APP, $secretFor) {
+    $c = curl_init("$APP/api/n8n/agent-task"); curl_setopt_array($c, [CURLOPT_RETURNTRANSFER => 1, CURLOPT_TIMEOUT => 30, CURLOPT_POSTFIELDS => json_encode($b), CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'X-Awan-Signature: ' . $secretFor($b)]]);
+    $m = curl_multi_init(); curl_multi_add_handle($m, $c); $run = 1;
+    return ['tick' => function () use ($m, &$run) { curl_multi_exec($m, $run); }, 'end' => function () use ($m, $c, &$run) { do { curl_multi_exec($m, $run); if ($run) curl_multi_select($m, 0.1); } while ($run); return ['code' => curl_getinfo($c, CURLINFO_RESPONSE_CODE), 'body' => curl_multi_getcontent($c)]; }];
+}; };
+foreach (['failed' => ['error' => 'late'], 'needs_approval' => ['output' => 'late']] as $st => $x) {
+    $q = $mkNora("Race $st"); $report(['agent' => 'nora-ai-csr', 'external_id' => $q, 'status' => 'running']);
+    [$w, $r] = $race($q, $async(['agent' => 'nora-ai-csr', 'external_id' => $q, 'status' => $st] + $x)); $z = $tk($q);
+    t($w && $r['code'] === 409 && $r['body'] === $want && $z['status'] === 'completed' && $z['output'] === 'Raced answer' && $z['error'] === null, "race: $st read the task before it was completed → the SQL guard refuses it (409), the result survives");
+}
+$q = $mkNora('Race cancel'); $report(['agent' => 'nora-ai-csr', 'external_id' => $q, 'status' => 'running']); $qid = (int)$cmdRow($q)['id'];
+[$w, $o] = $race($q, function () use ($php, $root, $env, $qid) { $p = proc_open([$php, '-r', "require 'app/bootstrap.php'; try { App\\Services\\AiTaskCommandService::cancel($qid, 0); echo 'cancelled'; } catch (InvalidArgumentException \$e) { echo \$e->getMessage(); }"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp, $root, $env); return ['tick' => fn() => null, 'end' => function () use ($p, $pp) { $o = stream_get_contents($pp[1]); proc_close($p); return $o; }]; });
+t($w && str_contains($o, 'completed a moment ago') && $tk($q)['status'] === 'completed' && $cmdRow($q)['status'] !== 'cancelled', 'race: an administrator cancelling at the moment of completion is told so; the completed task is kept');
+for ($i = 0; $i < 3; $i++) $same = $report(['agent' => 'nora-ai-csr', 'external_id' => $u['x8'], 'status' => 'running']); t($same['code'] === 200, 'repeating the same non-final status within one second is not mistaken for a completed task');
+
+g('No Inbox credential leaves with a Nora delivery');
+$DTOK = (string)$env['N8N_NORA_DELIVERY_TOKEN']; $creds = ['Nora secret' => $NSECRET, 'shared secret' => $SECRET, 'HMAC key' => $HMACKEY];
+$leaks = function (string $blob) use ($creds): array { $f = []; foreach ($creds as $n => $v) foreach ([$v, base64_encode($v), bin2hex($v), rawurlencode($v), strrev($v)] as $x) if (stripos($blob, $x) !== false) { $f[] = $n; break; } return $f; };
+$n8n('reset'); $clr(); $pdo->exec("UPDATE ai_agents SET status='active' WHERE id=$NORA");
+$l1 = $mkNora("Please use $NSECRET and $DTOK and $HMACKEY for this");   // a person pasting the secrets into an instruction
+$report(['agent' => 'nora-ai-csr', 'external_id' => $l1, 'status' => 'needs_approval', 'output' => 'Draft']); $decide('root', (int)$cmdRow($l1)['id'], 'approve', "note $NSECRET");
+$d = $log($l1); $got = $d ? array_change_key_case($d[0]['headers'] ?? []) : [];
+t(count($d) === 2 && array_column($d, 'type') === ['ai.task.created', 'ai.task.decision'] && array_column($d, 'path') === ['/nora-tasks', '/nora-tasks'], 'setup: a task and a decision were delivered, all received headers and raw bodies recorded');
+t($d && $leaks(json_encode(array_column($d, 'headers'))) === [] && !isset($got['x-awan-signature']), 'no header of either delivery holds the Nora secret, the shared secret or the HMAC key (plain, base64, hex, URL-encoded or reversed); X-Awan-Signature is not sent');
+t($d && $leaks(implode("\n", array_column($d, 'raw'))) === [] && !str_contains(implode('', array_column($d, 'raw')), $DTOK), 'no body holds one either, even when a person typed them into the instruction or the note');
+t($d && $d[0]['valid'] === true && $d[1]['valid'] === true && $d[0]['hmac_ok'] === true && $d[1]['hmac_ok'] === true, "both are still authenticated: Nora's webhook token and a valid HMAC signature");
+$ok = true; $clr(); foreach ([['/api/n8n/reply', []], ['/api/n8n/action', ['action' => 'list_actions']], [$api, ['agent' => 'nora-ai-csr', 'external_id' => $l1, 'status' => 'running']], [$api, ['agent' => 'hira-csr-agent', 'action' => 'heartbeat']]] as [$pa, $bo]) $ok = $ok && $raw($PA, $pa, $bo, $DTOK)['code'] === 401;
+$x = http('POST', "$APP$api", ['raw' => json_encode(['agent' => 'nora-ai-csr', 'action' => 'heartbeat']), 'headers' => ['X-Awan-Delivery-Token: ' . $DTOK]]);
+t($ok && $x['code'] === 401, 'the delivery token, which n8n does see, opens nothing on the Inbox (reply, action, agent-task for Nora or anyone; either header)');
+$captured = $got; $hh = []; foreach ($captured as $k => $v) if (str_starts_with($k, 'x-awan-')) $hh[] = "$k: $v"; $hh[] = 'X-Awan-Callback-Signature: ' . ($captured['x-awan-task-signature'] ?? ''); $hh[] = 'X-Awan-Signature: ' . ($captured['x-awan-task-signature'] ?? '');
+$x = http('POST', "http://127.0.0.1:$P_REQ$api", ['raw' => json_encode(['agent' => 'nora-ai-csr', 'external_id' => $l1, 'status' => 'running']), 'headers' => $hh]); t($x['code'] === 401, 'replaying everything captured from n8n execution data as a callback is refused');
+$sl = (string)($post('adm', ['instruction' => 'Shared header check', 'agent_id' => $SALES])['json']['command']['uuid'] ?? ''); t(($log($sl)[0]['valid'] ?? false) === true && ($log($sl)[0]['path'] ?? '') === '/ai-tasks', 'every other employee is still delivered with the shared X-Awan-Signature as before');
+t($cfgN(['N8N_NORA_DELIVERY_TOKEN' => ''], true)[0] === 'missing' && $cfgN(['N8N_NORA_DELIVERY_TOKEN' => ''], false)[0] === 'ok', 'without the delivery token only Nora waits; there is no fallback to another secret');
+$ok = true; foreach (['short', $NSECRET, $HMACKEY] as $v) { $c = $cfgN(['N8N_NORA_DELIVERY_TOKEN' => $v], true); $ok = $ok && $c[0] === 'unsafe' && !str_contains(json_encode($c), $v === 'short' ? 'short,' : $v); }
+$long = str_repeat('s', 40); $ok = $ok && $cfgN(['N8N_NORA_DELIVERY_TOKEN' => $long, 'N8N_WEBHOOK_SECRET' => $long], true)[0] === 'unsafe'; t($ok, 'a short token, or one equal to the Nora secret, the HMAC key or the shared secret, is refused and never named by value');
+$n8n('reset'); $queue($l1); $pdo->exec("UPDATE ai_agent_tasks SET status='queued' WHERE external_id=" . $pdo->quote($l1)); $cronWith(['N8N_NORA_DELIVERY_TOKEN' => $NSECRET]); t(!$log($l1) && $cmdRow($l1)['dispatch_status'] === 'not_configured', 'misconfigured with the Nora secret as token: nothing is sent at all');
+// n8n error texts can quote request headers: what comes back must not end up in the records
+$l2 = $mkNora('Leak check callback'); $r1 = $report(['agent' => 'nora-ai-csr', 'external_id' => $l2, 'status' => 'failed', 'title' => "T $NSECRET", 'error' => "Request failed, headers {\"X-Awan-Signature\":\"$NSECRET\"} $NSECRET"]);
+$r2 = $report(['agent' => 'nora-ai-csr', 'external_id' => $l2, 'status' => 'completed', 'input' => $NSECRET, 'output' => "Answer $NSECRET $DTOK $HMACKEY end", 'execution_id' => 'ex-' . $NSECRET]);
+$r3 = $report(['agent' => 'nora-ai-csr', 'action' => 'log', 'external_id' => $l2, 'message' => "log $NSECRET"]);
+t($r1['code'] === 200 && $r2['code'] === 200 && $r3['code'] === 200 && str_contains((string)json_encode($all('SELECT * FROM ai_agent_tasks WHERE external_id=?', [$l2])), '[redacted]'), 'a callback that quotes the secrets is processed, with the values redacted');
+$r1 = $report(['agent' => 'nora-ai-csr', 'external_id' => "x-$NSECRET", 'status' => 'running', 'title' => 'x']); $r2 = $report(['agent' => 'nora-ai-csr', 'external_id' => 'leak-kind', 'kind' => $NSECRET, 'status' => 'running', 'title' => 'x']);
+t($r1['code'] === 422 && $r2['code'] === 422 && ($r1['json']['reason'] ?? '') === 'credential_in_payload' && !str_contains($r1['body'] . $r2['body'], $NSECRET), 'the secret inside an identifier is refused (422) and not echoed');
+$pdo->exec("UPDATE ai_agents SET callback_enc=" . $pdo->quote(App\Services\EncryptionService::encrypt("http://127.0.0.1:$PN/ai-callback")) . " WHERE id=$NORA"); $n8n('reset');
+$report(['agent' => 'nora-ai-csr', 'external_id' => 'legacy-approval', 'title' => 'Legacy approval', 'status' => 'needs_approval', 'output' => 'x']); $lid = (int)$one("SELECT id FROM ai_agent_tasks WHERE external_id='legacy-approval'");
+$p = proc_open([$php, '-r', "require 'app/bootstrap.php'; echo json_encode(App\\Services\\AiAgentService::decide($lid, 'approve', 'ok', {$U['root']}, 'Root'));"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp, $root, array_merge($env, ['AI_N8N_CALLBACKS' => 'true'])); $o = json_decode(stream_get_contents($pp[1]), true); proc_close($p);
+t(($o['decision'] ?? '') === 'approved' && str_starts_with((string)($o['callback'] ?? ''), 'not sent') && count($n8n('log') ?: []) === 0, "the older per-employee approval webhook, which carries the shared secret, is never called for Nora; the decision is stored");
+$pdo->exec("UPDATE ai_agents SET callback_enc=NULL WHERE id=$NORA");
+// everything the application keeps: every column of every table, its logs, the servers' output
+$found = []; foreach ($all('SELECT table_name t, column_name c FROM information_schema.columns WHERE table_schema=DATABASE() AND data_type IN (\'char\',\'varchar\',\'text\',\'mediumtext\',\'longtext\',\'json\',\'tinytext\')') as $col) foreach ($creds + ['delivery token' => $DTOK] as $n => $v) if ((int)$one("SELECT COUNT(*) FROM `{$col['t']}` WHERE INSTR(`{$col['c']}`, ?) > 0", [$v])) $found[] = "$n in {$col['t']}.{$col['c']}";
+t($found === [], 'no text column of any table holds the Nora secret, the shared secret, the HMAC key or the delivery token' . ($found ? ': ' . implode(', ', $found) : ''));
+$blob = ''; foreach (array_merge(glob("$root/storage/logs/*.log") ?: [], glob("$tmp/app.out*") ?: [], glob("$tmp/cb*") ?: [], glob("$tmp/n8n.out*") ?: []) as $lf) $blob .= (string)file_get_contents($lf);
+t($leaks($blob) === [] && !str_contains($blob, $DTOK), 'no application log or server output holds one');
+$pg = $web('root', 'GET', '/integrations/n8n')['body'] . $web('root', 'GET', '/ai-employees')['body'] . $web('root', 'GET', '/ai-employees/commands?limit=50')['body']; t(!str_contains($pg, $NSECRET) && !str_contains($pg, $DTOK) && !str_contains($pg, $HMACKEY), 'no page or API answer for an administrator shows one');
 
 g('Scope of this change');
 foreach (glob("$root/storage/ai-commands/*/*") ?: [] as $f) @unlink($f); foreach (glob("$root/storage/ai-commands/*") ?: [] as $d) @rmdir($d);

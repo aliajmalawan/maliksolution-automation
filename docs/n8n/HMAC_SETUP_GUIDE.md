@@ -28,7 +28,7 @@ Empty values stay empty strings (the separator is still written). Implementation
 
 Two headers are sent together on purpose:
 
-* `X-Awan-Signature` — the existing shared secret (`N8N_WEBHOOK_SECRET`). The n8n **Task Webhook** node still uses *Header Auth* (`Header Auth account`), so it keeps working. It is **not** the HMAC key.
+* `X-Awan-Signature` — the existing shared secret (`N8N_WEBHOOK_SECRET`). The n8n **Task Webhook** node still uses *Header Auth* (`Header Auth account`), so it keeps working. It is **not** the HMAC key. (Nora AI's own webhook uses `X-Awan-Delivery-Token` instead: `docs/NORA_AI_TASKS.md` §3.)
 * `X-Awan-Task-Signature` + `X-Awan-Timestamp` — the new HMAC, checked by the nodes behind the webhook.
 
 The callback Inbox ← n8n (`POST /api/n8n/agent-task`) always requires the `X-Awan-Signature` shared secret. For the agent `nora-ai-csr` it can additionally require an HMAC signature (`X-Awan-Callback-Signature`, `X-Awan-Timestamp`, `X-Awan-Event-Id`) with replay protection, controlled by `N8N_AI_TASKS_CALLBACK_HMAC=off|optional|required` (default `off` = behaviour as before). The exact contract, the four n8n Code nodes and the rollout order (off → optional → required, migration 039 before `optional`) are in `HMAC_CALLBACK_CONTRACT.md`; deployment is in `HMAC_PRODUCTION_DEPLOYMENT.md` (§4 and §11). WhatsApp/Meta webhooks and the Master Inbox webhook are untouched.

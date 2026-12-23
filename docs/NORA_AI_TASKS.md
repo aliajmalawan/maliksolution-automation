@@ -34,9 +34,9 @@ INSERT IGNORE INTO migrations (name) VALUES ('036_nora_ai_agent.php');
 
 ## 2. n8n workflow — `docs/n8n/nora_ai_task_orchestrator.json`
 Name **Malik Solution - Nora AI Task Orchestrator** (separate workflow, imported inactive). Import: n8n → Workflows → Import from file. It does NOT contain the Master, a WhatsApp trigger/node, `/api/n8n/reply`, `/api/n8n/action`.
-Flow: Task Webhook (POST `awan-ai-tasks-nora`, Header Auth `X-Awan-Signature`) → Validate Event → Event Valid? → Deduplicate Event ID → Duplicate? → Respond 200 → Is Task Created? → **Report Running → Approval Check (running result)** → Validate Nora Agent and Department → Nora AI → Prepare Result → Has Output? → **Report Completed**; AI errors, empty answers and a rejected result → Failure Reason → **Report Failed**.
+Flow: Task Webhook (POST `awan-ai-tasks-nora`, Header Auth `X-Awan-Delivery-Token`) → Validate Event → Event Valid? → Deduplicate Event ID → Duplicate? → Respond 200 → Is Task Created? → **Report Running → Approval Check (running result)** → Validate Nora Agent and Department → Nora AI → Prepare Result → Has Output? → **Report Completed**; AI errors, empty answers and a rejected result → Failure Reason → **Report Failed**.
 Before activating you must do (the file cannot contain them):
-1. Create/choose the **Header Auth** credential: name `X-Awan-Signature`, value = the existing `N8N_WEBHOOK_SECRET` (same value as in the Inbox `.env`). Select it on the Webhook and the three HTTP nodes.
+1. Create **two new Header Auth** credentials, typed into n8n's credential store by the owner. *Nora delivery*: name `X-Awan-Delivery-Token`, value = `N8N_NORA_DELIVERY_TOKEN`; select it on the Webhook only. *Nora callbacks*: name `X-Awan-Signature`, value = `N8N_NORA_TASK_SECRET`; select it on every Report HTTP node. Do not use the shared `N8N_WEBHOOK_SECRET` credential in any Nora node (the JSON file and `scripts/build_nora_master.js` still name it: change the selection after import).
 2. Paste the **approved CSR system prompt** into the `Nora AI` node (copied from the Master's CSR node; remove anything about sending to customers) and select the **same model credential/model** as the Master. I did not have n8n access, so these two are placeholders.
 3. Check `ALLOWED_REPORT_HOST` in the Validate Event node (`inbox.maliksolution.com`). The secret is only ever sent to that host, to `task.report.url`; redirects are not followed.
 
@@ -63,15 +63,47 @@ Each of the three reports is: HTTP node (never throws on a status; a network err
 Known limits: an `ai.task.decision` event is only acknowledged (it carries no instruction, so a paused task is not resumed). The app stores the latest `completed` callback. A task sent without an agent (orchestrator routing) is taken by the `running` report before the workflow sees it is not Nora's and reports it failed: always choose **Send to: Nora AI**, and do not use this webhook for other employees.
 
 ## 3. Environment variables (Inbox `.env`, owner only)
-`N8N_AI_TASKS_WEBHOOK_URL=https://<your-n8n-host>/webhook/awan-ai-tasks-nora` — https, no credentials, not equal to `N8N_WEBHOOK_URL`, path not `awan-inbox-csr-events`. `N8N_WEBHOOK_SECRET` already exists (16+ chars). Nothing else.
-**Do NOT set it before reviewing the queue.** Every task with status Queued is sent on the next cron run (every minute) once the URL exists:
+| Variable | Value |
+|---|---|
+| `N8N_NORA_TASKS_WEBHOOK_URL` | `https://<your-n8n-host>/webhook/awan-ai-tasks-nora` — https, no credentials, not the Master webhook, not the same webhook as `N8N_AI_TASKS_WEBHOOK_URL` (both are refused if they are equal) |
+| `N8N_NORA_TASK_SECRET` | a new secret, 32+ characters, different from `N8N_WEBHOOK_SECRET` and `N8N_AI_TASKS_HMAC_KEY`. Create it yourself; never commit it |
+| `N8N_NORA_DELIVERY_TOKEN` | a new secret, 32+ characters, different from the three others. Header Auth value of Nora's webhook |
+| `N8N_AI_TASKS_HMAC_KEY` | unchanged |
+
+**Do not put Nora's URL in `N8N_AI_TASKS_WEBHOOK_URL`** (nor in Integrations → n8n → AI tasks): that one receives the tasks of every other AI employee.
+
+**Credential rules** (`NoraTaskAuth`). The caller is identified by which secret it sends in `X-Awan-Signature`, not by the `agent` in the body:
+
+| Secret sent | `/api/n8n/agent-task` for Nora | `/api/n8n/agent-task` for another agent | `/api/n8n/reply`, `/api/n8n/action` |
+|---|---|---|---|
+| `N8N_NORA_TASK_SECRET` | accepted (every action) | 403 `agent_not_allowed_for_credential` | 401 |
+| `N8N_WEBHOOK_SECRET` | 401 `nora_auth_required` | unchanged | unchanged |
+
+If `N8N_NORA_TASK_SECRET` is missing or unsafe, requests for Nora answer 503 `nora_auth_not_configured`; there is no fallback. The callback HMAC is a separate, later check and is unchanged. In n8n, the four Report nodes need a new Header Auth credential (header `X-Awan-Signature`, this value) instead of the shared one.
+
+**What n8n sees and what it does not.** n8n keeps the headers and body of a received request in its execution data, so a delivery to Nora's webhook never carries a credential that opens the Inbox:
+
+| Value | How n8n gets it | Sent by the Inbox? | What it opens |
+|---|---|---|---|
+| `N8N_NORA_TASK_SECRET` | typed into n8n's credential store | never | `/api/n8n/agent-task`, Nora only |
+| `N8N_AI_TASKS_HMAC_KEY` | typed into n8n's credential store | never (only signatures made with it) | nothing by itself |
+| `N8N_WEBHOOK_SECRET` | not needed by any Nora node | not to Nora's webhook | the shared endpoints |
+| `N8N_NORA_DELIVERY_TOKEN` | typed into n8n's credential store | with every delivery (`X-Awan-Delivery-Token`) | Nora's n8n webhook only; the Inbox accepts it nowhere |
+
+The token only lets a request in; the *Verify HMAC* node must still reject it unless the signature is valid. In n8n, use the credential selector, never an expression, Set/Code node or `$env` for these values (those would appear in execution data). If a callback quotes one of them (for example an n8n error text), the Inbox redacts it before storing; inside `external_id` or `kind` it is refused (422 `credential_in_payload`). The older per-employee approval webhook (`AI_N8N_CALLBACKS`) sends the shared secret and is therefore never called for Nora.
+
+**Dispatch rules.** Nora's tasks and approval decisions are sent only while she is `active`; paused, they stay queued ("On hold") without using an attempt. Pausing does not recall a task n8n already accepted, but its callbacks are refused (409 `paused`). On the shared webhook Nora is not offered to the orchestrator, so she only gets tasks routed or assigned to her in the Inbox.
+
+**Completed is final.** A callback (any agent) that would move a completed task to another status gets 409 `already_completed`; repeating `completed` is accepted.
+
+**Do NOT set the webhook before reviewing the queue.** Every task with status Queued is sent on the next cron run (every minute) once the URL exists:
 `SELECT dispatch_status, COUNT(*) FROM ai_task_requests WHERE status='queued' GROUP BY dispatch_status;` — cancel what you don't want in the Command Center first.
 
 ## 4. Safe go-live order
-1. Backups exist (DB export + the n8n backup zip). 2. Apply section 1. Check AI Employees shows Nora AI (active, Customer Support). 3. Import the workflow, finish its 3 settings, test the Nora node with pinned data inside n8n (the report nodes would write to production, so leave them disconnected/unexecuted in that test). 4. Review/cancel queued tasks. 5. Activate the workflow (the Webhook only; no WhatsApp trigger is in it). 6. Set `N8N_AI_TASKS_WEBHOOK_URL`. 7. Send ONE task: Send to **Nora AI**, text "Reply with the single word NORA_TEST_OK" → Queued → Running → Completed with result + n8n execution id. Do not use customer data.
+1. Backups exist (DB export + the n8n backup zip). 2. Apply section 1. Check AI Employees shows Nora AI (active, Customer Support). 3. Import the workflow, finish its 3 settings, test the Nora node with pinned data inside n8n (the report nodes would write to production, so leave them disconnected/unexecuted in that test). 4. Review/cancel queued tasks. 5. Activate the workflow (the Webhook only; no WhatsApp trigger is in it). 6. Set `N8N_NORA_TASK_SECRET` and `N8N_NORA_DELIVERY_TOKEN`, then `N8N_NORA_TASKS_WEBHOOK_URL`. 7. Send ONE task: Send to **Nora AI**, text "Reply with the single word NORA_TEST_OK" → Queued → Running → Completed with result + n8n execution id. Do not use customer data.
 
 ## 5. Rollback
-1. Remove the `N8N_AI_TASKS_WEBHOOK_URL` line (tasks stay Queued again, nothing is sent). 2. Deactivate the n8n workflow. 3. `UPDATE ai_agents SET status='paused' WHERE slug='nora-ai-csr';` (or run the rollback SQL if it has no tasks). Master, Hira, `whatsapp-ai`, channel 44 and the Meta webhook are untouched throughout.
+1. Remove the `N8N_NORA_TASKS_WEBHOOK_URL` line (her tasks stay Queued again, nothing is sent). 2. Deactivate the n8n workflow. 3. `UPDATE ai_agents SET status='paused' WHERE slug='nora-ai-csr';` (or run the rollback SQL if it has no tasks). Master, Hira, `whatsapp-ai`, channel 44 and the Meta webhook are untouched throughout.
 
 ## 6. Local verification (throw-away DB, mock n8n; no real n8n/WhatsApp)
 - `php tests/ai_task_commands.php` — group "Nora AI" (application side).

@@ -15,6 +15,8 @@ namespace App\Services;
  *  - "Queued" is shown until n8n itself reports "running". Accepting the webhook call is not execution.
  *  - Nothing is invented: a task nobody picked up stays Queued and says why (n8n not configured / retrying / unreachable).
  *  - The task is forwarded to its OWN webhook (N8N_AI_TASKS_WEBHOOK_URL). It is never sent to the Inbox → n8n webhook used by the WhatsApp AI.
+ *  - Nora AI is isolated: her tasks and decisions go only to N8N_NORA_TASKS_WEBHOOK_URL (no fallback) and only while she is active; every other
+ *    employee keeps using N8N_AI_TASKS_WEBHOOK_URL and can never reach Nora's webhook.
  */
 final class AiTaskCommandService
 {
@@ -37,21 +39,53 @@ final class AiTaskCommandService
     }
 
     // ------------------------------------------------------------------ configuration
-    /** @return array{0:string,1:string} [state ok|missing|unsafe, message] */
-    public static function config(): array
+    /**
+     * @param bool $nora true = Nora AI's own webhook, false = the webhook of every other employee
+     * @return array{0:string,1:string} [state ok|missing|unsafe, message or URL]
+     */
+    public static function config(bool $nora = false): array
     {
-        $u = N8nService::aiTasksUrl();
-        if ($u === '') return ['missing', 'N8N_AI_TASKS_WEBHOOK_URL is not set — tasks stay queued until an n8n AI-task workflow is connected.'];
+        $name = $nora ? 'N8N_NORA_TASKS_WEBHOOK_URL' : 'N8N_AI_TASKS_WEBHOOK_URL';
+        $u = $nora ? self::noraWebhookUrl() : N8nService::aiTasksUrl();
+        if ($u === '') return ['missing', $nora ? "$name is not set — Nora AI's tasks stay queued until her own n8n workflow is connected."
+            : "$name is not set — tasks stay queued until an n8n AI-task workflow is connected."];
         $p = parse_url($u);
         if (!$p || empty($p['host']) || !in_array($p['scheme'] ?? '', ['https', 'http'], true) || isset($p['user']) || isset($p['pass'])
-            || (($p['scheme'] === 'http') && env('APP_ENV') !== 'testing')) return ['unsafe', 'N8N_AI_TASKS_WEBHOOK_URL must be an https URL without credentials.'];
+            || (($p['scheme'] === 'http') && env('APP_ENV') !== 'testing')) return ['unsafe', "$name must be an https URL without credentials."];
         $main = N8nService::url();
         if (($main !== '' && rtrim($main, '/') === rtrim($u, '/')) || basename((string)($p['path'] ?? '')) === N8nService::MASTER_PATH)
-            return ['unsafe', 'N8N_AI_TASKS_WEBHOOK_URL must not be the Inbox → n8n (Master) webhook. Use a separate AI-task workflow.'];
+            return ['unsafe', "$name must not be the Inbox → n8n (Master) webhook. Use a separate AI-task workflow."];
+        if (self::sameEndpoint(N8nService::aiTasksUrl(), self::noraWebhookUrl()))
+            return ['unsafe', 'N8N_AI_TASKS_WEBHOOK_URL and N8N_NORA_TASKS_WEBHOOK_URL must be different webhooks: Nora AI does not share hers.'];
         if (strlen(N8nService::secret()) < 16) return ['missing', 'N8N_WEBHOOK_SECRET (16+ characters) is not set.'];
+        if ($nora && ($why = NoraTaskAuth::deliveryProblem()) !== '') return [str_contains($why, 'is not set') ? 'missing' : 'unsafe', $why];
         if (($why = AiTaskSignature::keyProblem()) !== '') return [AiTaskSignature::key() === '' ? 'missing' : 'unsafe', $why];   // fail closed: no unsigned task ever leaves the Inbox
         return ['ok', $u];
     }
+
+    /** Nora AI's own webhook (.env only): her tasks go here and nowhere else, and no other employee's task ever does. */
+    private static function noraWebhookUrl(): string { return trim((string)env('N8N_NORA_TASKS_WEBHOOK_URL', '')); }
+
+    /** Same host, port and path (scheme, letter case of the host, a trailing slash and the query string do not make it a different webhook). */
+    private static function sameEndpoint(string $a, string $b): bool
+    {
+        $k = function (string $u): ?string {
+            $p = parse_url($u);
+            return $p && !empty($p['host']) ? strtolower($p['host']) . ':' . ($p['port'] ?? (($p['scheme'] ?? '') === 'http' ? 80 : 443)) . rtrim(rawurldecode($p['path'] ?? ''), '/') : null;
+        };
+        return $k($a) !== null && $k($a) === $k($b);
+    }
+
+    /** Header Auth of the receiving n8n webhook. Nora's gets a token that is worthless against the Inbox; the shared secret is never sent to her webhook. */
+    private static function webhookAuth(bool $nora): string { return $nora ? NoraTaskAuth::deliveryHeader() : 'X-Awan-Signature: ' . N8nService::secret(); }
+
+    private static function isNora(?array $agent): bool { return $agent !== null && strtolower((string)$agent['slug']) === AiTaskCallbackAuth::AGENT_SLUG; }
+
+    /**
+     * SQL condition (r = ai_task_requests, a = its employee) for "may be sent now". Nora: exact slug and active. Everybody else: unchanged.
+     * It is part of the claiming UPDATE itself, so pausing Nora between selecting and claiming a task wins.
+     */
+    private const SENDABLE = "(a.id IS NULL OR a.slug <> '" . AiTaskCallbackAuth::AGENT_SLUG . "' OR (BINARY a.slug = '" . AiTaskCallbackAuth::AGENT_SLUG . "' AND a.status = 'active'))";
 
     // ------------------------------------------------------------------ submit
     /**
@@ -266,9 +300,10 @@ final class AiTaskCommandService
         if (!self::ready()) return 0;
         self::rerouteDue();
         try { self::notifyDue(); } catch (\Throwable $e) { log_error('ai approvals notify: ' . $e->getMessage()); }   // migration 028 may not be applied yet
-        $st = db()->prepare("SELECT id FROM ai_task_requests WHERE status='queued' AND (
-                (dispatch_status IN ('pending','retry','not_configured') AND next_attempt_at <= NOW())
-                OR (dispatch_status='sending' AND dispatch_locked_at < NOW() - INTERVAL " . self::STALE_LOCK_MINUTES . " MINUTE)) ORDER BY id LIMIT " . max(1, $max));
+        // held tasks (Nora paused) are left out here too, so they cannot fill the batch and hold up everybody else's
+        $st = db()->prepare("SELECT r.id FROM ai_task_requests r LEFT JOIN ai_agents a ON a.id=r.agent_id WHERE r.status='queued' AND (
+                (r.dispatch_status IN ('pending','retry','not_configured') AND r.next_attempt_at <= NOW())
+                OR (r.dispatch_status='sending' AND r.dispatch_locked_at < NOW() - INTERVAL " . self::STALE_LOCK_MINUTES . " MINUTE)) AND " . self::SENDABLE . ' ORDER BY r.id LIMIT ' . max(1, $max));
         $st->execute();
         $n = 0;
         foreach ($st->fetchAll(\PDO::FETCH_COLUMN) as $id) if (self::dispatchOne((int)$id)) $n++;
@@ -278,12 +313,14 @@ final class AiTaskCommandService
     /** One delivery attempt. @return bool true when n8n accepted the task */
     public static function dispatchOne(int $id): bool
     {
-        $claim = db()->prepare("UPDATE ai_task_requests SET dispatch_status='sending', dispatch_locked_at=NOW(), dispatch_attempts=dispatch_attempts+1
-                                WHERE id=? AND status='queued' AND (dispatch_status IN ('pending','retry','not_configured') OR (dispatch_status='sending' AND dispatch_locked_at < NOW() - INTERVAL " . self::STALE_LOCK_MINUTES . ' MINUTE))');
+        $claim = db()->prepare("UPDATE ai_task_requests r LEFT JOIN ai_agents a ON a.id=r.agent_id
+                                SET r.dispatch_status='sending', r.dispatch_locked_at=NOW(), r.dispatch_attempts=r.dispatch_attempts+1
+                                WHERE r.id=? AND r.status='queued' AND (r.dispatch_status IN ('pending','retry','not_configured') OR (r.dispatch_status='sending' AND r.dispatch_locked_at < NOW() - INTERVAL " . self::STALE_LOCK_MINUTES . ' MINUTE)) AND ' . self::SENDABLE);
         $claim->execute([$id]);
         if ($claim->rowCount() !== 1) return false;
         $row = self::row($id);
-        [$cfg, $url] = self::config();
+        $nora = self::isNora($row['agent_id'] ? AiAgentService::find((int)$row['agent_id']) : null);
+        [$cfg, $url] = self::config($nora);   // the webhook and its credential follow the task's employee
         if ($cfg !== 'ok') {
             db()->prepare("UPDATE ai_task_requests SET dispatch_status='not_configured', dispatch_attempts=GREATEST(dispatch_attempts-1,0), dispatch_error=?, next_attempt_at=NOW() + INTERVAL 5 MINUTE, dispatch_locked_at=NULL, updated_at=NOW() WHERE id=?")
                 ->execute([mb_substr($url, 0, 500), $id]);
@@ -298,7 +335,7 @@ final class AiTaskCommandService
             CURLOPT_POST => true, CURLOPT_POSTFIELDS => $body, CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 5, CURLOPT_TIMEOUT => 15, CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_PROTOCOLS => env('APP_ENV') === 'testing' ? (CURLPROTO_HTTP | CURLPROTO_HTTPS) : CURLPROTO_HTTPS,
             CURLOPT_HTTPHEADER => array_merge(['Content-Type: application/json', 'X-Awan-Event-Id: ' . $payload['event_id'], 'X-Awan-Event-Type: ai.task.created',
-                'X-Awan-Signature: ' . N8nService::secret(), 'X-Awan-Attempt: ' . (int)$row['dispatch_attempts']], $sig),   // X-Awan-Signature = the n8n webhook's Header Auth; X-Awan-Task-Signature = the HMAC
+                self::webhookAuth($nora), 'X-Awan-Attempt: ' . (int)$row['dispatch_attempts']], $sig),   // webhookAuth = the n8n webhook's Header Auth; X-Awan-Task-Signature = the HMAC
         ]);
         $resp = curl_exec($ch); $http = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE); $err = $resp === false ? curl_error($ch) : null; curl_close($ch);
 
@@ -352,9 +389,9 @@ final class AiTaskCommandService
                 'how' => 'POST {agent: <slug>, external_id: <task.external_id>, status: running|needs_approval|completed|failed, output (required with completed), execution_id (required with completed), error (with failed)}'],
         ];
         if (!$agent) {   // orchestrator: only suitable employees, never the whole roster
-            $pool = self::candidates();
+            $pool = array_filter(self::candidates(), fn($a) => !self::isNora($a));   // this goes to the shared webhook; Nora's work only ever goes to her own
             if ($row['department']) $pool = array_values(array_filter($pool, fn($a) => $a['department'] === $row['department']));
-            $out['routing']['candidates'] = array_map(fn($a) => ['slug' => $a['slug'], 'name' => $a['name'], 'department' => $a['department'], 'role' => $a['role'], 'responsibilities' => $a['responsibilities']], $pool);
+            $out['routing']['candidates'] = array_map(fn($a) => ['slug' => $a['slug'], 'name' => $a['name'], 'department' => $a['department'], 'role' => $a['role'], 'responsibilities' => $a['responsibilities']], array_values($pool));
         }
         return $out;
     }
@@ -377,7 +414,7 @@ final class AiTaskCommandService
                             LEFT JOIN ai_agents a ON a.id = COALESCE(t.agent_id, c.agent_id)
                             LEFT JOIN users u ON u.id = c.user_id";
     private const SELECT = "SELECT c.*, t.id AS task_id, t.status AS t_status, t.output AS t_output, t.error AS t_error, t.progress AS t_progress, t.started_at AS t_started, t.finished_at AS t_finished, t.duration_ms AS t_duration,
-                                   a.name AS agent_name, a.slug AS agent_slug, a.department AS agent_department, u.name AS user_name " . self::FROM_;
+                                   a.name AS agent_name, a.slug AS agent_slug, a.status AS agent_status, a.department AS agent_department, u.name AS user_name " . self::FROM_;
 
     public static function get(int $id): ?array
     {
@@ -408,6 +445,8 @@ final class AiTaskCommandService
                 'sent' => 'Delivered to n8n — waiting for it to start.',
                 default => 'Queued — waiting to be sent to n8n.',
             };
+            if (in_array($r['dispatch_status'], ['pending', 'retry', 'not_configured'], true) && strtolower((string)$r['agent_slug']) === AiTaskCallbackAuth::AGENT_SLUG && $r['agent_status'] !== 'active')
+                $info = 'On hold — ' . $r['agent_name'] . ' is not active. The task stays queued and is sent once Nora is active again.';
         }
         $me = function_exists('auth_user') ? (auth_user()['id'] ?? null) : null; $own = $me !== null && $r['user_id'] !== null && (int)$me === (int)$r['user_id'];
         $can = ['decide' => $eff === 'awaiting_approval', 'approve' => $eff === 'awaiting_approval' && !$own, 'own_task' => $own, 'assign' => $pending, 'cancel' => in_array($eff, ['draft', 'queued', 'running', 'awaiting_approval'], true), 'retry' => $eff === 'failed' && (int)$r['retries'] < self::MAX_RETRIES, 'submit' => $eff === 'draft'];
@@ -595,28 +634,31 @@ final class AiTaskCommandService
     public static function notifyDue(int $max = 20): int
     {
         if (!self::approvalsReady()) return 0;
-        $st = db()->query("SELECT id FROM ai_task_approvals WHERE (notify_status IN ('pending','retry','not_configured') AND notify_next_at <= NOW())
-                           OR (notify_status='sending' AND notify_locked_at < NOW() - INTERVAL " . self::STALE_LOCK_MINUTES . " MINUTE) ORDER BY id LIMIT " . max(1, $max));
+        $st = db()->query("SELECT p.id FROM ai_task_approvals p LEFT JOIN ai_task_requests r ON r.id=p.command_id LEFT JOIN ai_agents a ON a.id=r.agent_id
+                           WHERE ((p.notify_status IN ('pending','retry','not_configured') AND p.notify_next_at <= NOW())
+                           OR (p.notify_status='sending' AND p.notify_locked_at < NOW() - INTERVAL " . self::STALE_LOCK_MINUTES . " MINUTE)) AND " . self::SENDABLE . ' ORDER BY p.id LIMIT ' . max(1, $max));
         $n = 0;
         foreach ($st->fetchAll(\PDO::FETCH_COLUMN) as $id) if (self::notifyOne((int)$id)) $n++;
         return $n;
     }
 
-    /** Tell n8n about a decision (ai.task.decision, same webhook and secret as the task itself). Retried like task deliveries; n8n can also read it with action "get". */
+    /** Tell n8n about a decision (ai.task.decision, same webhook and authentication as the task itself). Retried like task deliveries; n8n can also read it with action "get". */
     public static function notifyOne(int $id): bool
     {
-        $claim = db()->prepare("UPDATE ai_task_approvals SET notify_status='sending', notify_locked_at=NOW(), notify_attempts=notify_attempts+1
-                                WHERE id=? AND (notify_status IN ('pending','retry','not_configured') OR (notify_status='sending' AND notify_locked_at < NOW() - INTERVAL " . self::STALE_LOCK_MINUTES . ' MINUTE))');
+        $claim = db()->prepare("UPDATE ai_task_approvals p LEFT JOIN ai_task_requests r ON r.id=p.command_id LEFT JOIN ai_agents a ON a.id=r.agent_id
+                                SET p.notify_status='sending', p.notify_locked_at=NOW(), p.notify_attempts=p.notify_attempts+1
+                                WHERE p.id=? AND (p.notify_status IN ('pending','retry','not_configured') OR (p.notify_status='sending' AND p.notify_locked_at < NOW() - INTERVAL " . self::STALE_LOCK_MINUTES . ' MINUTE)) AND ' . self::SENDABLE);
         $claim->execute([$id]);
         if ($claim->rowCount() !== 1) return false;
         $a = db()->prepare('SELECT * FROM ai_task_approvals WHERE id=?'); $a->execute([$id]); $a = $a->fetch();
-        [$cfg, $url] = self::config();
+        $row = self::row((int)$a['command_id']);
+        $agent = $row && $row['agent_id'] ? AiAgentService::find((int)$row['agent_id']) : null;
+        $nora = self::isNora($agent);
+        [$cfg, $url] = self::config($nora);
         if ($cfg !== 'ok') {
             db()->prepare("UPDATE ai_task_approvals SET notify_status='not_configured', notify_attempts=GREATEST(notify_attempts-1,0), notify_error=?, notify_next_at=NOW() + INTERVAL 5 MINUTE, notify_locked_at=NULL WHERE id=?")->execute([mb_substr($url, 0, 500), $id]);
             return false;
         }
-        $row = self::row((int)$a['command_id']);
-        $agent = $row && $row['agent_id'] ? AiAgentService::find((int)$row['agent_id']) : null;
         $eventId = self::eventIdFor('ai.task.decision:' . $id);
         $evt = ['contract_version' => 1, 'event_id' => $eventId, 'event_type' => 'ai.task.decision', 'occurred_at' => date('c'),
             'task' => ['id' => $row['command_uuid'] ?? null, 'external_id' => $row['command_uuid'] ?? null, 'run' => (int)$a['run']],
@@ -634,7 +676,7 @@ final class AiTaskCommandService
         curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $body, CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 5, CURLOPT_TIMEOUT => 15, CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_PROTOCOLS => env('APP_ENV') === 'testing' ? (CURLPROTO_HTTP | CURLPROTO_HTTPS) : CURLPROTO_HTTPS,
             CURLOPT_HTTPHEADER => array_merge(['Content-Type: application/json', 'X-Awan-Event-Id: ' . $eventId, 'X-Awan-Event-Type: ai.task.decision',
-                'X-Awan-Signature: ' . N8nService::secret(), 'X-Awan-Attempt: ' . (int)$a['notify_attempts']], $sig)]);
+                self::webhookAuth($nora), 'X-Awan-Attempt: ' . (int)$a['notify_attempts']], $sig)]);
         $resp = curl_exec($ch); $http = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE); $err = $resp === false ? curl_error($ch) : null; curl_close($ch);
         if ($http >= 200 && $http < 300) {
             db()->prepare("UPDATE ai_task_approvals SET notify_status='sent', notified_at=NOW(), notify_http=?, notify_error=NULL, notify_locked_at=NULL WHERE id=?")->execute([$http, $id]);
@@ -712,7 +754,8 @@ final class AiTaskCommandService
             db()->prepare("UPDATE ai_task_requests SET status='cancelled', cancelled_by=?, dispatch_locked_at=NULL, updated_at=NOW() WHERE id=?")->execute([$userId ?: null, $id]);
             $tid = self::taskId((string)$row['command_uuid']);
             if ($tid) { $t = db()->prepare('SELECT agent_id FROM ai_agent_tasks WHERE id=?'); $t->execute([$tid]);
-                AiAgentService::upsertTask((int)$t->fetchColumn(), ['external_id' => $row['command_uuid'], 'status' => 'cancelled', 'error' => 'Cancelled by an administrator', 'note' => 'Cancelled from the Command Center']); }
+                AiAgentService::upsertTask((int)$t->fetchColumn(), ['external_id' => $row['command_uuid'], 'status' => 'cancelled', 'error' => 'Cancelled by an administrator', 'note' => 'Cancelled from the Command Center'], $blocked);
+                if ($blocked) throw new \InvalidArgumentException('This task was completed a moment ago and can no longer be cancelled.'); }
         });
         AuditService::log('ai.command_cancel', 'ai_command', $id, 'cancelled');
         return self::get($id) ?? [];

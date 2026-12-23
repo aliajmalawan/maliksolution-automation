@@ -25,7 +25,7 @@ function protected_changed(string $root, string $paths): string
 {
     $g = fn(string $a) => trim((string)shell_exec('git -C ' . escapeshellarg($root) . ' ' . $a));
     $out = trim($g('status --porcelain -- ' . $paths) . "\n" . $g('diff --name-only ' . release_base($root) . ' -- ' . $paths));
-    // N8nController: the owner approved ONE change (the callback-HMAC hook in agentTask, N8N_AI_TASKS_CALLBACK_HMAC). It is accepted only while it is exactly that.
+    // N8nController: the owner approved two changes (the callback-HMAC hook and Nora's own credential on agent-task). Accepted only while it is exactly those.
     if (str_contains($out, 'app/Controllers/N8nController.php') && n8n_controller_change_is_approved($root)) {
         $out = trim(implode("\n", array_filter(preg_split('/\r?\n/', $out), fn($l) => !str_contains($l, 'app/Controllers/N8nController.php'))));
     }
@@ -33,23 +33,35 @@ function protected_changed(string $root, string $paths): string
 }
 
 /**
- * The ONLY change N8nController.php may have against the release base: the callback-HMAC hook in agentTask() (N8N_AI_TASKS_CALLBACK_HMAC).
- * Exactly this: right after the line `$in = $this->authenticatedJson('api/n8n/agent-task');` the single original line
- * `[$code, $body] = AiAgentService::handleApi($in);` is replaced by the nine lines below, and nothing else in the file differs (compared line by line,
- * whitespace at the ends ignored). Any other added/removed/moved line, or a second hunk, is refused.
+ * The ONLY changes N8nController.php may have against the release base. Each entry replaces the listed original line(s), which must occur exactly once, by the
+ * listed new ones; the result must equal the current file line by line (whitespace at the ends ignored). Anything else is refused.
+ *  1. callback-HMAC hook in agentTask() (N8N_AI_TASKS_CALLBACK_HMAC)
+ *  2. Nora's own credential on agent-task only (N8N_NORA_TASK_SECRET, NoraTaskAuth): the refusal block, the opt-in parameter and the one extra check
  */
-const N8N_CONTROLLER_ANCHOR = '$in = $this->authenticatedJson(\'api/n8n/agent-task\');';
-const N8N_CONTROLLER_REMOVED = '[$code, $body] = AiAgentService::handleApi($in);';
-const N8N_CONTROLLER_ADDED = [
-    '$cb = \App\Services\AiTaskCallbackAuth::gate($in, $_SERVER);   // extra HMAC layer for nora-ai-csr task callbacks only (N8N_AI_TASKS_CALLBACK_HMAC, default off)',
-    'if ($cb[\'respond\'] !== null) {',
-    '[$rc, $rb] = $cb[\'respond\'];',
-    'ApiLogService::record(\'in\', \'POST\', \'api/n8n/agent-task\', $rc, null, $rc >= 400 ? (string)($rb[\'error\'] ?? \'\') : null);',
-    'json_out($rb, $rc);',
-    '}',
-    'try { [$code, $body] = AiAgentService::handleApi($in); }',
-    'catch (\Throwable $e) { \App\Services\AiTaskCallbackAuth::finish($cb[\'claim\'], 500); throw $e; }',
-    '\App\Services\AiTaskCallbackAuth::finish($cb[\'claim\'], $code);',
+const N8N_CONTROLLER_EDITS = [
+    [
+        ['$in = $this->authenticatedJson(\'api/n8n/agent-task\');', '[$code, $body] = AiAgentService::handleApi($in);'],
+        [
+            '$in = $this->authenticatedJson(\'api/n8n/agent-task\', true);',
+            '$deny = \App\Services\NoraTaskAuth::refusal($in, $_SERVER[\'HTTP_X_AWAN_SIGNATURE\'] ?? null);   // Nora has her own secret (N8N_NORA_TASK_SECRET); the shared one never acts for her',
+            'if ($deny !== null) {',
+            'log_error(\'n8n api/n8n/agent-task rejected: \' . $deny[1][\'reason\']);',
+            'ApiLogService::record(\'in\', \'POST\', \'api/n8n/agent-task\', $deny[0], null, (string)$deny[1][\'error\']);',
+            'json_out($deny[1], $deny[0]);',
+            '}',
+            '$cb = \App\Services\AiTaskCallbackAuth::gate($in, $_SERVER);   // extra HMAC layer for nora-ai-csr task callbacks only (N8N_AI_TASKS_CALLBACK_HMAC, default off)',
+            'if ($cb[\'respond\'] !== null) {',
+            '[$rc, $rb] = $cb[\'respond\'];',
+            'ApiLogService::record(\'in\', \'POST\', \'api/n8n/agent-task\', $rc, null, $rc >= 400 ? (string)($rb[\'error\'] ?? \'\') : null);',
+            'json_out($rb, $rc);',
+            '}',
+            'try { [$code, $body] = AiAgentService::handleApi($in); }',
+            'catch (\Throwable $e) { \App\Services\AiTaskCallbackAuth::finish($cb[\'claim\'], 500); throw $e; }',
+            '\App\Services\AiTaskCallbackAuth::finish($cb[\'claim\'], $code);',
+        ],
+    ],
+    [['private function authenticatedJson(string $endpoint): array'], ['private function authenticatedJson(string $endpoint, bool $allowNora = false): array']],
+    [['if (!N8nService::verify($sig)) {'], ['if (!N8nService::verify($sig) && !($allowNora && \App\Services\NoraTaskAuth::verify($sig))) {']],
 ];
 
 /** Pure comparison of two file contents (also used by tests/n8n_guard_selftest.php). */
@@ -57,13 +69,12 @@ function n8n_controller_diff_is_approved(string $base, string $current): bool
 {
     $b = array_map('trim', preg_split('/\r?\n/', $base)); $c = array_map('trim', preg_split('/\r?\n/', $current));
     if ($b === $c) return true;                                   // no change at all
-    $n = min(count($b), count($c)); $p = 0;
-    while ($p < $n && $b[$p] === $c[$p]) $p++;                    // common prefix
-    $q = 0;
-    while ($q < $n - $p && $b[count($b) - 1 - $q] === $c[count($c) - 1 - $q]) $q++;   // common suffix (never overlapping the prefix)
-    $bm = array_slice($b, $p, count($b) - $p - $q); $cm = array_slice($c, $p, count($c) - $p - $q);
-    if ($bm !== [N8N_CONTROLLER_REMOVED] || $cm !== N8N_CONTROLLER_ADDED) return false;
-    return $p > 0 && $b[$p - 1] === N8N_CONTROLLER_ANCHOR;        // exactly where it belongs: directly after the agent-task authentication line
+    foreach (N8N_CONTROLLER_EDITS as [$old, $new]) {
+        $at = array_values(array_filter(array_keys($b), fn($i) => array_slice($b, $i, count($old)) === $old));
+        if (count($at) !== 1) return false;
+        array_splice($b, $at[0], count($old), $new);
+    }
+    return $b === $c;
 }
 
 function n8n_controller_change_is_approved(string $root): bool

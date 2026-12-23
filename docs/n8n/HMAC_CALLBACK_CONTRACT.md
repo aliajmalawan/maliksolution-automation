@@ -12,7 +12,7 @@ Approved decisions (owner): replay protection with a dedicated table, 10 minutes
 | same endpoint, any other agent (Hira `hira-csr-agent`, `fx-*`, …) | unchanged |
 | same endpoint, action `heartbeat`, `health`, `log`, `get` (also for Nora) | unchanged |
 | `/api/n8n/reply`, `/api/n8n/action`, WhatsApp/Meta webhooks, Gmail, CSR, Sales, human Hira | untouched (no code change) |
-| shared secret `X-Awan-Signature` | **always checked first, in every mode** (unchanged) |
+| Header Auth `X-Awan-Signature` | **always checked first, in every mode**. For Nora it must be `N8N_NORA_TASK_SECRET`; the shared `N8N_WEBHOOK_SECRET` is refused for her (see `docs/NORA_AI_TASKS.md` §3) |
 
 The slug is matched the way the database resolves it (case-insensitive, trimmed), so `NORA-AI-CSR` or ` nora-ai-csr ` cannot be used to dodge the check.
 

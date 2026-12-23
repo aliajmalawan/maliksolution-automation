@@ -43,13 +43,14 @@ if (str_starts_with($path, '/api/v1/') || $path === '/__control/api') {
     }
     http_response_code(404); echo '{"message":"not found"}'; exit;
 }
-if (!in_array($path, ['/hook', '/ai-callback', '/ai-tasks'], true)) { http_response_code(404); exit; } // /ai-callback: approval webhook, /ai-tasks: Command Center task webhook (AI Employees)
+if (!in_array($path, ['/hook', '/ai-callback', '/ai-tasks', '/nora-tasks'], true)) { http_response_code(404); exit; } // /ai-callback: approval webhook, /ai-tasks: Command Center task webhook (AI Employees), /nora-tasks: Nora AI's own
 $raw = file_get_contents('php://input');
 $ts = $_SERVER['HTTP_X_AWAN_TIMESTAMP'] ?? ''; $sig = $_SERVER['HTTP_X_AWAN_SIGNATURE'] ?? '';
 $valid = $secret !== '' && hash_equals($secret, $sig);
+if ($path === '/nora-tasks') { $tok = (string)getenv('N8N_NORA_DELIVERY_TOKEN'); $valid = $tok !== '' && hash_equals($tok, $_SERVER['HTTP_X_AWAN_DELIVERY_TOKEN'] ?? ''); }   // her webhook has its own Header Auth
 // AI-task webhook: the HMAC the n8n "Verify HMAC" node enforces (same fields, same order), checked here with the dedicated key. Never logs the key.
 $hmacOk = null; $hmacWhy = null; $hsig = $_SERVER['HTTP_X_AWAN_TASK_SIGNATURE'] ?? '';
-if ($path === '/ai-tasks') {
+if ($path === '/ai-tasks' || $path === '/nora-tasks') {
     require_once __DIR__ . '/../app/Services/AiTaskSignature.php';
     $b = json_decode($raw, true) ?: [];
     $f = \App\Services\AiTaskSignature::fieldsFromBody($b, (string)($_SERVER['HTTP_X_AWAN_EVENT_ID'] ?? ''), ($b['event_type'] ?? '') === 'ai.task.created' ? (string)($b['report']['url'] ?? '') : rtrim((string)getenv('APP_URL'), '/') . '/api/n8n/agent-task');
@@ -62,6 +63,6 @@ $fp = fopen($failF, 'c+'); flock($fp, LOCK_EX);
 $f = json_decode((string)stream_get_contents($fp), true);
 if ($f && $f['n'] > 0) { $code = $f['code']; $f['n']--; ftruncate($fp, 0); rewind($fp); fwrite($fp, json_encode($f)); }
 flock($fp, LOCK_UN); fclose($fp);
-file_put_contents($logF, json_encode(['valid' => $valid, 'hmac_ok' => $hmacOk, 'hmac_why' => $hmacWhy, 'ts' => $ts, 'task_sig' => $hsig, 'code' => $code, 'event_id' => $_SERVER['HTTP_X_AWAN_EVENT_ID'] ?? null, 'type' => $_SERVER['HTTP_X_AWAN_EVENT_TYPE'] ?? null,
+file_put_contents($logF, json_encode(['path' => $path, 'headers' => $path === '/nora-tasks' ? getallheaders() : null, 'raw' => $path === '/nora-tasks' ? $raw : null, 'valid' => $valid, 'hmac_ok' => $hmacOk, 'hmac_why' => $hmacWhy, 'ts' => $ts, 'task_sig' => $hsig, 'code' => $code, 'event_id' => $_SERVER['HTTP_X_AWAN_EVENT_ID'] ?? null, 'type' => $_SERVER['HTTP_X_AWAN_EVENT_TYPE'] ?? null,
     'attempt' => (int)($_SERVER['HTTP_X_AWAN_ATTEMPT'] ?? 0), 'body' => json_decode($raw, true)]) . "\n", FILE_APPEND | LOCK_EX);
 http_response_code($code); echo json_encode(['received' => true]);

@@ -34,6 +34,12 @@ final class AiTaskCallbackAuth
     public static function applies(array $in): bool
     {
         if ((is_string($in['action'] ?? null) ? $in['action'] : 'task') !== 'task') return false;
+        return self::isNora($in);
+    }
+
+    /** Does this request act for nora-ai-csr? Any action; the slug is compared the way the database resolves it, so a spelling variant cannot dodge the check. */
+    public static function isNora(array $in): bool
+    {
         if (!is_string($in['agent'] ?? null)) return false;
         $slug = trim($in['agent']);
         if (strtolower($slug) === self::AGENT_SLUG) return true;
