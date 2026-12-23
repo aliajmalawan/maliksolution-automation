@@ -588,9 +588,11 @@ t($ver($fields, (string)((int)$ts + 1), $sg) === 'invalid signature', 'wrong tim
 t($ver($fields, $ts, 'v1=' . str_repeat('0', 64)) === 'invalid signature', 'well-formed but wrong signature → invalid');
 t($ver($fields, $ts, '') === 'missing or malformed signature' && $ver($fields, $ts, substr($sg, 3)) === 'missing or malformed signature' && $ver($fields, $ts, strtoupper($sg)) === 'missing or malformed signature', 'missing, prefix-less and upper-case signatures are refused');
 t($ver($fields, '', $sg) === 'missing or expired timestamp' && $ver($fields, 'abc', $sg) === 'missing or expired timestamp' && $ver($fields, '12345', $sg) === 'missing or expired timestamp', 'missing or non-10-digit timestamp is refused');
-$sg2 = $SIG::sign($KEY, (string)(time() - 301), $fields);
-t($ver($fields, (string)(time() - 301), $sg2) === 'missing or expired timestamp' && $ver($fields, (string)(time() + 301), $SIG::sign($KEY, (string)(time() + 301), $fields)) === 'missing or expired timestamp', 'expired (301 s old) and future-dated (301 s ahead) requests are refused, even when correctly signed');
-t($ver($fields, (string)(time() - 299), $SIG::sign($KEY, (string)(time() - 299), $fields)) === '', 'a request 299 s old is still accepted');
+$nowO = 1800000000;   // injected clock: the boundary checks must not depend on how long the test takes
+$tsO = fn(int $d) => (string)($nowO + $d);
+t($ver($fields, $tsO(-301), $SIG::sign($KEY, $tsO(-301), $fields), $nowO) === 'missing or expired timestamp' && $ver($fields, $tsO(301), $SIG::sign($KEY, $tsO(301), $fields), $nowO) === 'missing or expired timestamp', 'expired (301 s old) and future-dated (301 s ahead) requests are refused, even when correctly signed (injected clock)');
+t($ver($fields, $tsO(-300), $SIG::sign($KEY, $tsO(-300), $fields), $nowO) === '' && $ver($fields, $tsO(300), $SIG::sign($KEY, $tsO(300), $fields), $nowO) === '', 'exactly 300 s old and exactly 300 s ahead are still accepted (injected clock)');
+t($ver($fields, $tsO(-299), $SIG::sign($KEY, $tsO(-299), $fields), $nowO) === '', 'a request 299 s old is still accepted (injected clock)');
 t($SIG::verify('another-key-another-key-another-key!', $ts, $sg, $fields) === 'invalid signature' && $SIG::verify('', $ts, $sg, $fields) === 'signature check is not configured', 'a different key, or no key, never verifies');
 // a copy of the real delivery, sent again over HTTP to the n8n test double (which runs the same check)
 $replay = function (array $body, string $ts, string $sig, string $eid) use ($PN, $n8n, $KEY): array {
@@ -647,7 +649,17 @@ $cbServer = function (int $port, array $over) use ($php, $root, $env, &$procs, $
 $P_OPT = 8341; $P_REQ = 8342; $P_NOKEY = 8343; $P_TYPO = 8344; $P_OFF = $PA;
 $cbServer($P_OPT, ['N8N_AI_TASKS_CALLBACK_HMAC' => 'optional']); $cbServer($P_REQ, ['N8N_AI_TASKS_CALLBACK_HMAC' => 'required']);
 $cbServer($P_NOKEY, ['N8N_AI_TASKS_CALLBACK_HMAC' => 'required', 'N8N_AI_TASKS_HMAC_KEY' => '']); $cbServer($P_TYPO, ['N8N_AI_TASKS_CALLBACK_HMAC' => 'requird']);
-$nodeSign = function (array $items, string $ts) use ($CBK, $root): ?array {
+// A real n8n workflow echoes the event id of the run that started it. For Command Center tasks the callbacks below therefore carry the task's current
+// run event id (L2 binds callbacks to the current run); ids that start with "cbtest-" stand for "the right one" here, anything else is used as given.
+$runEventId = function (array $item): array {
+    if (($item['event_id'] ?? '') !== '' && str_starts_with((string)$item['event_id'], 'cbtest-') && ($c = \App\Services\AiTaskCommandService::byUuid((string)($item['external_id'] ?? ''))))
+        $item['event_id'] = \App\Services\AiTaskCommandService::currentEventIds($c)[0];
+    if (isset($item['run_event_id']) && str_starts_with((string)$item['run_event_id'], 'cbtest-') && ($c = \App\Services\AiTaskCommandService::byUuid((string)($item['external_id'] ?? ''))))
+        $item['run_event_id'] = \App\Services\AiTaskCommandService::currentEventIds($c)[0];   // v2 recovery: the run being recovered
+    return $item;
+};
+$nodeSign = function (array $items, string $ts) use ($CBK, $root, $runEventId): ?array {
+    $items = array_map($runEventId, $items);
     $p = @proc_open(['node', $root . '/tests/n8n_callback_sign.js'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp, $root);
     if (!is_resource($p)) return null;
     fwrite($pp[0], json_encode(['key' => $CBK, 'ts' => $ts, 'items' => $items])); fclose($pp[0]);
@@ -673,18 +685,21 @@ $items = [
     ['kind' => 'completed', 'external_id' => $u['done'], 'event_id' => $e2, 'output' => "Reply drafted.\nLine two \u{2014} unicode, \"quotes\" / slash", 'execution_id' => 'exec-9001', 'workflow_id' => 'wf-nora'],
     ['kind' => 'failed', 'external_id' => $u['fail'], 'event_id' => $e3, 'error' => 'Nora AI error: timeout', 'execution_id' => 'exec-9002', 'workflow_id' => 'wf-nora'],
     ['kind' => 'completed', 'needs_approval' => true, 'external_id' => $u['appr'], 'event_id' => $e4, 'output' => 'Draft for approval', 'execution_id' => 'exec-9003', 'workflow_id' => 'wf-nora'],
-    ['kind' => 'stuck', 'external_id' => $u['stuck'], 'event_id' => '', 'error' => 'The run stopped before finishing. Use Retry to run the task again.'],
+    ['kind' => 'stuck', 'external_id' => $u['stuck'], 'event_id' => '', 'run_event_id' => 'cbtest-stuck-run', 'error' => 'The run stopped before finishing. Use Retry to run the task again.'],
 ];
 $V = $nodeSign($items, $ts);
 $hasNode = is_array($V) && count($V) === 5;
 if (!$hasNode) echo "  SKIP node is not available: the JavaScript-signed checks use PHP signing instead\n";
-$php_sign = function (array $item, string $ts) use ($CBK, $CBSIG): array {   // fallback only when node is missing
+$php_sign = function (array $item, string $ts) use ($CBK, $CBSIG, $runEventId): array {   // fallback only when node is missing
+    $item = $runEventId($item);
     $st = $item['kind'] === 'running' ? 'running' : ($item['kind'] === 'completed' ? (empty($item['needs_approval']) ? 'completed' : 'needs_approval') : 'failed');
     $b = ['agent' => 'nora-ai-csr', 'external_id' => $item['external_id'], 'status' => $st];
     if ($item['kind'] === 'completed') $b += ['output' => $item['output'], 'execution_id' => $item['execution_id'], 'workflow_id' => $item['workflow_id']];
     if ($item['kind'] === 'failed') $b += ['error' => $item['error'], 'execution_id' => $item['execution_id'], 'workflow_id' => $item['workflow_id']];
     if ($item['kind'] === 'stuck') $b += ['error' => $item['error']];
-    $f = $CBSIG::callbackFields($b, (string)$item['event_id']); $h = ['X-Awan-Timestamp' => $ts, 'X-Awan-Callback-Signature' => $CBSIG::signCallback($CBK, $ts, $f)]; if ($item['event_id'] !== '') $h['X-Awan-Event-Id'] = $item['event_id'];
+    $rid = ($item['kind'] === 'stuck' && isset($item['run_event_id'])) ? (string)$item['run_event_id'] : null;
+    $f = $CBSIG::callbackFields($b, (string)$item['event_id'], $rid); $h = ['X-Awan-Timestamp' => $ts, 'X-Awan-Callback-Signature' => $CBSIG::signCallback($CBK, $ts, $f)]; if ($item['event_id'] !== '') $h['X-Awan-Event-Id'] = $item['event_id'];
+    if ($rid !== null) $h += ['X-Awan-Callback-Version' => '2', 'X-Awan-Run-Event-Id' => $rid];
     return ['kind' => $item['kind'], 'headers' => $h, 'body' => $b];
 };
 if (!$hasNode) $V = array_map(fn($i) => $php_sign($i, $ts), $items);
@@ -700,7 +715,7 @@ t($CBSIG::signCallback($CBK, '1700000000', $f0) === 'v1=' . hash_hmac('sha256', 
 t($CBSIG::signCallback($CBK, '1700000000', $f0) !== $CBSIG::sign($CBK, '1700000000', ['event_id' => 'ev-0000001', 'event_type' => 'ai.task.created', 'external_id' => 'T-1', 'agent_slug' => 'nora-ai-csr', 'routing_method' => '', 'decision' => '', 'report_url' => '', 'text' => '']), 'a callback signature differs from any Inbox→n8n signature (own direction tag)');
 if ($hasNode) {
     $chk = true;
-    foreach ($V as $x) { $f = $CBSIG::callbackFields($x['body'], (string)($x['headers']['X-Awan-Event-Id'] ?? '')); $chk = $chk && $CBSIG::callbackSigningString($ts, $f) === $x['sign_input'] && $CBSIG::verifyCallback($CBK, $ts, $x['headers']['X-Awan-Callback-Signature'], $f) === ''; }
+    foreach ($V as $x) { $f = $CBSIG::callbackFields($x['body'], (string)($x['headers']['X-Awan-Event-Id'] ?? ''), $x['headers']['X-Awan-Run-Event-Id'] ?? null); $chk = $chk && $CBSIG::callbackSigningString($ts, $f) === $x['sign_input'] && $CBSIG::verifyCallback($CBK, $ts, $x['headers']['X-Awan-Callback-Signature'], $f) === ''; }
     t($chk, 'the n8n-side JavaScript builds exactly the signing text PHP builds, for all four callbacks (running, completed/needs_approval, failed, recovery failed)');
 }
 
@@ -717,7 +732,7 @@ t($res[0]['code'] === 200 && ($listed($u['run'])['status'] ?? '') === 'running',
 t($res[1]['code'] === 200 && ($listed($u['done'])['status'] ?? '') === 'completed' && str_contains((string)$listed($u['done'])['result'], 'Line two'), "optional: $src completed callback (multi-line unicode output) is accepted; the result is stored");
 t($res[2]['code'] === 200 && ($listed($u['fail'])['status'] ?? '') === 'failed', "optional: $src failed callback is accepted");
 t($res[3]['code'] === 200 && ($listed($u['appr'])['status'] ?? '') === 'awaiting_approval', "optional: $src needs_approval callback is accepted");
-t($res[4]['code'] === 200 && ($listed($u['stuck'])['status'] ?? '') === 'failed' && !isset($V[4]['headers']['X-Awan-Event-Id']), "optional: $src recovery 'stuck' failed callback is accepted with NO event id, execution id or workflow id");
+t($res[4]['code'] === 200 && ($listed($u['stuck'])['status'] ?? '') === 'failed' && !isset($V[4]['headers']['X-Awan-Event-Id']), "optional: $src recovery 'stuck' failed callback (contract v2: run id, no event id / execution id / workflow id) is accepted");
 t($replays() === $r0 + 5, 'optional: one replay-store row per verified callback');
 t((int)$one('SELECT COUNT(*) FROM n8n_callback_replays WHERE sig_hash=?', [hash('sha256', 'callback|' . $V[1]['headers']['X-Awan-Callback-Signature'])]) === 1 && (int)$one('SELECT COUNT(*) FROM n8n_callback_replays WHERE sig_hash=?', [$V[1]['headers']['X-Awan-Callback-Signature']]) === 0, 'only a hash of the signature is stored, never the signature');
 $r = $cbSend($P_OPT, ['agent' => 'nora-ai-csr', 'external_id' => $u['x3'], 'status' => 'running']);
@@ -749,12 +764,17 @@ $hdrCases = [
     'too short event id' => [function (&$b, &$h) { $h['X-Awan-Event-Id'] = 'abc'; }, 'invalid_event_id'],
 ];
 foreach ($hdrCases as $name => [$fn, $why]) { [$b, $h] = $mut($fn); $r = $cbSend($P_OPT, $b, $h); t($r['code'] === 401 && ($r['json']['reason'] ?? '') === $why, "headers: $name → 401 $why"); }
-foreach ([-301 => 'expired (301 s old)', 301 => 'future-dated (301 s ahead)'] as $d => $name) {
+foreach ([-310 => 'expired (310 s old)', 310 => 'future-dated (310 s ahead)'] as $d => $name) {   // 310, not 301: signing spawns node, so the clock may tick between timestamp and request (the exact ±300/±301 boundary is tested with an injected clock below)
     $tt = (string)(time() + $d); $x = $one1(['kind' => 'running', 'external_id' => $u['x5'], 'event_id' => $ev()], $tt);
     $r = $cbSend($P_OPT, $x['body'], $x['headers']); t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'expired_timestamp' && ($listed($u['x5'])['status'] ?? '') !== 'running', "timestamp: $name, correctly signed → 401 expired_timestamp, nothing stored");
 }
 $tt = (string)(time() - 290); $x = $one1(['kind' => 'running', 'external_id' => $u['x5'], 'event_id' => $ev()], $tt);
 $r = $cbSend($P_OPT, $x['body'], $x['headers']); t($r['code'] === 200, 'timestamp: 290 s old is still inside ±300 s → accepted');
+$nowC = 1800000000; $fC = $CBSIG::callbackFields(['agent' => 'nora-ai-csr', 'external_id' => 'T-1', 'status' => 'running'], 'ev-0000001');
+foreach ([-301 => 'expired_timestamp', -300 => '', 300 => '', 301 => 'expired_timestamp'] as $d => $want) {
+    $tsC = (string)($nowC + $d);
+    t($CBSIG::verifyCallback($CBK, $tsC, $CBSIG::signCallback($CBK, $tsC, $fC), $fC, $nowC) === $want, 'timestamp boundary (injected clock): ' . sprintf('%+d', $d) . ' s → ' . ($want === '' ? 'accepted' : $want));
+}
 t($replays() === $before + 1, 'rejected callbacks (401 / 422) never consume a replay-store row');
 
 // -- event id contract: empty only for the recovery callback (Report Stuck Failed); every other status needs a valid non-empty id
@@ -778,17 +798,17 @@ foreach ($noEid as $label => [$item]) {
     t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'invalid_event_id', "event id: $label, with an empty X-Awan-Event-Id header → 401 invalid_event_id");
 }
 t($replays() === $beforeEid, 'event id: refused callbacks consume no replay-store row');
-$rec = $one1(['kind' => 'stuck', 'external_id' => $u['e7'], 'event_id' => '', 'error' => 'The run stopped before finishing.'], $ts);
-t(!isset($rec['headers']['X-Awan-Event-Id']) && !array_key_exists('execution_id', $rec['body']) && !array_key_exists('workflow_id', $rec['body']), 'event id: the recovery callback is built without event id, execution_id and workflow_id');
+$rec = $one1(['kind' => 'stuck', 'external_id' => $u['e7'], 'event_id' => '', 'run_event_id' => 'cbtest-e7-run', 'error' => 'The run stopped before finishing.'], $ts);
+t(!isset($rec['headers']['X-Awan-Event-Id']) && !array_key_exists('execution_id', $rec['body']) && !array_key_exists('workflow_id', $rec['body']), 'event id: the v2 recovery callback is built without event id, execution_id and workflow_id (it names the run in X-Awan-Run-Event-Id)');
 $r = $cbSend($P_REQ, $rec['body'], $rec['headers']);
-t($r['code'] === 200 && ($listed($u['e7'])['status'] ?? '') === 'failed', 'event id: the recovery (Report Stuck Failed) callback without event id is accepted, also in required mode');
+t($r['code'] === 200 && ($listed($u['e7'])['status'] ?? '') === 'failed', 'event id: the v2 recovery (Report Stuck Failed) callback is accepted, also in required mode');
 $rec2 = $one1(['kind' => 'failed', 'external_id' => $u['e8'], 'event_id' => '', 'error' => 'The run stopped', 'execution_id' => '', 'workflow_id' => ''], $ts);
 $r = $cbSend($P_OPT, $rec2['body'], $rec2['headers']);
-t($r['code'] === 200 && ($listed($u['e8'])['status'] ?? '') === 'failed', 'event id: a failed callback whose execution_id and workflow_id are empty strings counts as the recovery callback');
-$rec3 = $one1(['kind' => 'stuck', 'external_id' => $u['e9'], 'event_id' => $ev(), 'error' => 'The run stopped'], $ts);
+t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'missing_run_id' && ($listed($u['e8'])['status'] ?? '') !== 'failed', 'event id: a failed callback whose execution_id and workflow_id are empty strings counts as the recovery callback and now needs the run id (v1 → 401 missing_run_id)');
+$rec3 = $one1(['kind' => 'stuck', 'external_id' => $u['e9'], 'event_id' => $ev(), 'run_event_id' => 'cbtest-e9-run', 'error' => 'The run stopped'], $ts);
 $rec3['headers']['X-Awan-Event-Id'] = $rec3['headers']['X-Awan-Event-Id'] ?? 'cbtest-extra-id';
 $r = $cbSend($P_OPT, $rec3['body'], $rec3['headers']);
-t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'invalid_signature', 'event id: adding an event id to a recovery callback that was signed without one is a tampered request (invalid_signature)');
+t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'invalid_event_id', 'event id: adding an event id to a v2 recovery callback is refused (invalid_event_id)');
 $in1 = ['agent' => 'nora-ai-csr', 'status' => 'failed']; $in2 = $in1 + ['execution_id' => 'x']; $in3 = ['agent' => 'nora-ai-csr', 'status' => 'completed']; $in4 = $in1 + ['workflow_id' => 'w'];
 t($CBA::isRecoveryCallback($in1) && !$CBA::isRecoveryCallback($in2) && !$CBA::isRecoveryCallback($in3) && !$CBA::isRecoveryCallback($in4) && !$CBA::isRecoveryCallback(['status' => 'running']) && $CBA::isRecoveryCallback($in1 + ['execution_id' => '', 'workflow_id' => '']), 'isRecoveryCallback(): only status failed without execution_id / workflow_id');
 
@@ -827,6 +847,11 @@ $tk = hash('sha256', 'unit-' . bin2hex(random_bytes(6)));
 t($CBA::claim($tk) === true && $CBA::claim($tk) === false, 'claim(): first caller wins, the second is a duplicate');
 $CBA::finish($tk, 200); t($CBA::claim($tk) === false, 'finish(…, 200) keeps the claim');
 $CBA::finish($tk, 500); t($CBA::claim($tk) === true, 'finish(…, 5xx) releases the claim so the same request can be retried');
+$CBA::finish($tk, 409); t($CBA::claim($tk) === true, 'L4: finish(…, 409) releases the claim');
+$CBA::finish($tk, 422); t($CBA::claim($tk) === true, 'L4: finish(…, 422) releases the claim');
+$CBA::finish($tk, 201); t($CBA::claim($tk) === false, 'L4: finish(…, 201) keeps the claim');
+$CBA::finish(null, 409); t(true, 'L4: finish(null, …) is a no-op');
+$CBA::release($tk);
 $ct = hash('sha256', 'concurrent-' . bin2hex(random_bytes(8))); $startAt = microtime(true) + 5.0; $cp = []; $cpp = [];
 $ccode = 'require "app/bootstrap.php"; $t=(float)$argv[1]; while (microtime(true) < $t) usleep(100); echo App\Services\AiTaskCallbackAuth::claim($argv[2]) === true ? "C" : "D";';
 for ($i = 0; $i < 12; $i++) $cp[$i] = proc_open([$php, '-r', $ccode, '--', (string)$startAt, $ct], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $cpp[$i], $root, $env);
@@ -988,7 +1013,7 @@ foreach (['nora-ai-csr' => $nd1, 'fx-sales' => $sd] as $ag => $uu) {
 }
 $r = $report(['agent' => 'nora-ai-csr', 'external_id' => $nd1, 'status' => 'completed', 'output' => 'Final answer', 'execution_id' => 'ex-1']); t($r['code'] === 200, 'repeating completed stays accepted (idempotent for n8n retries)');
 $nf = $mkNora('Late success'); $report(['agent' => 'nora-ai-csr', 'external_id' => $nf, 'status' => 'failed', 'error' => 'stuck']); $r = $done('nora-ai-csr', $nf); t($r['code'] === 200 && $tk($nf)['status'] === 'completed', 'failed → completed (a late success) stays possible');
-$stuck = $mkNora('Late recovery'); $done('nora-ai-csr', $stuck); $sx = $one1(['kind' => 'stuck', 'external_id' => $stuck, 'event_id' => '', 'error' => 'stopped'], (string)time()); $r = $cbSend($P_REQ, $sx['body'], $sx['headers']);
+$stuck = $mkNora('Late recovery'); $done('nora-ai-csr', $stuck); $sx = $one1(['kind' => 'stuck', 'external_id' => $stuck, 'event_id' => '', 'run_event_id' => 'cbtest-late-run', 'error' => 'stopped'], (string)time()); $r = $cbSend($P_REQ, $sx['body'], $sx['headers']);
 t($r['code'] === 409 && $r['body'] === $want && $tk($stuck)['status'] === 'completed', 'a signed "Report Stuck Failed" arriving after completion is refused');
 
 // races: the late callback has already read "running" when the completion commits (row lock held while it runs)  (INNODB_TRX is cached for 100 ms, so it is polled more slowly than that)
@@ -1051,6 +1076,306 @@ t($found === [], 'no text column of any table holds the Nora secret, the shared 
 $blob = ''; foreach (array_merge(glob("$root/storage/logs/*.log") ?: [], glob("$tmp/app.out*") ?: [], glob("$tmp/cb*") ?: [], glob("$tmp/n8n.out*") ?: []) as $lf) $blob .= (string)file_get_contents($lf);
 t($leaks($blob) === [] && !str_contains($blob, $DTOK), 'no application log or server output holds one');
 $pg = $web('root', 'GET', '/integrations/n8n')['body'] . $web('root', 'GET', '/ai-employees')['body'] . $web('root', 'GET', '/ai-employees/commands?limit=50')['body']; t(!str_contains($pg, $NSECRET) && !str_contains($pg, $DTOK) && !str_contains($pg, $HMACKEY), 'no page or API answer for an administrator shows one');
+
+g('Follow-up M2: Retry never discards a completed result');
+$clr(); $pdo->exec("UPDATE ai_agents SET status='active' WHERE id=$NORA"); $n8n('reset');
+$retryIn = function (int $id) use ($php, $root, $env) { return function () use ($php, $root, $env, $id) {
+    $p = proc_open([$php, '-r', "require 'app/bootstrap.php'; try { App\\Services\\AiTaskCommandService::retry($id, 0); echo 'retried'; } catch (InvalidArgumentException \$e) { echo 'refused: ' . \$e->getMessage(); }"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp, $root, $env);
+    return ['tick' => fn() => null, 'end' => function () use ($p, $pp) { $o = stream_get_contents($pp[1]); proc_close($p); return $o; }];
+}; };
+$mkFailed = function (string $text, string $agent = 'nora-ai-csr') use ($post, $NORA, $SALES, $report) { $x = (string)($post('adm', ['instruction' => $text, 'agent_id' => $agent === 'nora-ai-csr' ? $NORA : $SALES])['json']['command']['uuid'] ?? ''); $report(['agent' => $agent, 'external_id' => $x, 'status' => 'failed', 'error' => 'timeout']); return $x; };
+foreach (['nora-ai-csr', 'fx-sales'] as $ag) {
+    $q = $mkFailed("Retry race $ag", $ag); $c0 = $cmdRow($q); $ev0 = (int)$one('SELECT COUNT(*) FROM ai_agent_events WHERE task_id=?', [$tk($q)['id']]); $sent0 = count($log($q));
+    [$w, $o] = $race($q, $retryIn((int)$c0['id'])); $z = $tk($q); $c1 = $cmdRow($q);
+    t($w && str_starts_with($o, 'refused') && $z['status'] === 'completed' && $z['output'] === 'Raced answer', "$ag, race: Retry pressed while the completion is being written → refused, the task stays completed with its result");
+    t((int)$c1['run'] === (int)$c0['run'] && (int)$c1['retries'] === (int)$c0['retries'] && $c1['dispatch_status'] === $c0['dispatch_status'] && (int)$one('SELECT COUNT(*) FROM ai_agent_events WHERE task_id=?', [$z['id']]) === $ev0 && count($log($q)) === $sent0, "$ag: the refused Retry leaves nothing behind (run, counter, queue, activity) and sends nothing");
+}
+$q = $mkNora('Retry completed'); $done('nora-ai-csr', $q); $r = $web('adm', 'POST', '/ai-employees/command/retry', ['id' => (int)$cmdRow($q)['id']]);
+t($r['code'] !== 200 && $tk($q)['status'] === 'completed' && $tk($q)['output'] === 'Final answer', 'Retry on a task that is already completed is refused (' . $r['code'] . ')');
+$q = $mkFailed('Retry normal'); $r = $web('adm', 'POST', '/ai-employees/command/retry', ['id' => (int)$cmdRow($q)['id']]);
+t($r['code'] === 200 && $tk($q)['status'] === 'queued' && (int)$cmdRow($q)['run'] === 2 && (int)$cmdRow($q)['retries'] === 1 && count($log($q)) === 2, 'Retry of a failed task still works: queued again, run 2, delivered again');
+$r = $done('nora-ai-csr', $q); t($r['code'] === 200 && $tk($q)['output'] === 'Final answer', '…and the retried run can complete');
+$q = $mkNora('Retry empty result'); $report(['agent' => 'nora-ai-csr', 'external_id' => $q, 'status' => 'running']); $pdo->exec("UPDATE ai_agent_tasks SET status='completed', output='  ' WHERE external_id=" . $pdo->quote($q)); $r = $web('adm', 'POST', '/ai-employees/command/retry', ['id' => (int)$cmdRow($q)['id']]);
+t($r['code'] === 200 && $tk($q)['status'] === 'queued', 'a completed task WITHOUT a result (shown as failed) can still be retried: there is nothing to lose');
+$q = $mkFailed('Retry twice'); $qi = (int)$cmdRow($q)['id']; $pdo->beginTransaction(); $pdo->query('SELECT id FROM ai_agent_tasks WHERE external_id=' . $pdo->quote($q) . ' FOR UPDATE')->fetchAll();
+$h1 = $retryIn($qi)(); $h2 = $retryIn($qi)(); usleep(1500000); $pdo->commit(); $o = [$h1['end'](), $h2['end']()]; sort($o);
+t($o[1] === 'retried' && str_starts_with($o[0], 'refused') && (int)$cmdRow($q)['run'] === 2 && (int)$cmdRow($q)['retries'] === 1, 'two administrators pressing Retry at the same moment start one new run, not two');
+$q = $mkFailed('Retry cancelled'); $qi = (int)$cmdRow($q)['id']; $pdo->beginTransaction(); $pdo->exec("UPDATE ai_task_requests SET status='cancelled' WHERE id=$qi"); $h = $retryIn($qi)(); usleep(1000000); $pdo->commit(); $o = $h['end']();
+t(str_starts_with($o, 'refused') && $cmdRow($q)['status'] === 'cancelled', 'race: a task cancelled at the moment of Retry stays cancelled');
+
+g('Follow-up L1: health reports never store a credential');
+$pdo->exec('DELETE FROM ai_agent_health'); $secrets = ['Nora secret' => $NSECRET, 'delivery token' => $DTOK, 'HMAC key' => $HMACKEY, 'shared secret' => $SECRET];
+$ok = true; $codes = [];
+foreach ($secrets as $n => $v) foreach (['execution_id' => $v, 'version' => $v, 'detail' => "d $v", 'both' => null] as $f => $val) {
+    $b = ['agent' => 'nora-ai-csr', 'action' => 'health', 'agent_id' => $NORA, 'checks' => ['workflow_active' => true, $v => $v]] + ($f === 'both' ? ['execution_id' => "run-$v", 'version' => "v1 $v", 'detail' => $v] : [$f => $val]);
+    $x = $report($b); $codes[] = $x['code']; $ok = $ok && !str_contains($x['body'], $v);
+}
+$rows = $all('SELECT * FROM ai_agent_health'); $blob = json_encode($rows, JSON_UNESCAPED_SLASHES) . json_encode($all('SELECT message FROM ai_agent_events'), JSON_UNESCAPED_SLASHES); $part = false;
+foreach ($secrets as $v) foreach ([$v, substr($v, 0, 24), substr($v, -24)] as $x) $part = $part || str_contains($blob, $x);
+t($ok && array_unique($codes) === [200] && count($rows) === 16 && !$part, 'execution_id, version, detail and unknown check names: no secret (nor its first or last 24 characters) is stored or echoed; all 16 reports are accepted');
+t(!in_array('[redacted]', array_column($rows, 'execution_id'), true) && count(array_filter($rows, fn($x) => str_contains((string)$x['version'], 'redacted'))) === 8, 'a redacted version says so; an execution_id that held a secret is dropped, so later reports are not mistaken for duplicates');
+$r1 = $report($hb = ['agent' => 'nora-ai-csr', 'action' => 'health', 'agent_id' => $NORA, 'execution_id' => '90211', 'version' => 'master 2.4.1', 'detail' => 'all fine']); $r2 = $report($hb); $x = $all("SELECT * FROM ai_agent_health WHERE execution_id='90211'");
+t(count($x) === 1 && $x[0]['version'] === 'master 2.4.1' && $x[0]['detail'] === 'all fine' && $r1['json']['duplicate'] === false && $r2['json']['duplicate'] === true, 'an ordinary health report is stored unchanged and still de-duplicated by execution_id');
+
+g('M3: a requested approval can only be settled by a person');
+$clr(); $pdo->exec("UPDATE ai_agents SET status='active' WHERE slug IN ('nora-ai-csr','hira-csr-agent','sales-agent','fx-sales')"); $aidOf = fn(string $s) => (int)$one('SELECT id FROM ai_agents WHERE slug=?', [$s]);
+$st = fn(string $u) => $all('SELECT status,decision,output FROM ai_agent_tasks WHERE external_id=?', [$u])[0] ?? []; $idOf = fn(string $u) => (int)$cmdRow($u)['id'];
+$say = function (string $ag, string $u, string $status, array $x = []) use ($report) { $r = $report(['agent' => $ag, 'external_id' => $u, 'status' => $status] + ($status === 'completed' ? ['output' => 'Unapproved result', 'execution_id' => 'ex-9'] : ($status === 'needs_approval' ? ['output' => 'Draft'] : [])) + $x); return $r['code'] . (($r['json']['reason'] ?? '') !== '' ? ':' . $r['json']['reason'] : ''); };
+$press = fn(string $u, string $who = 'root') => $web($who, 'POST', '/ai-employees/command/retry', ['id' => $idOf($u)])['code'];
+$P = '409:approval_pending'; $n = 0;
+foreach (['nora-ai-csr', 'hira-csr-agent', 'sales-agent', 'fx-sales'] as $ag) {
+    $new = function () use ($post, $aidOf, $ag, $say, &$n) { $u = (string)($post('adm', ['instruction' => 'M3 check ' . ++$n, 'agent_id' => $aidOf($ag)])['json']['command']['uuid'] ?? ''); $say($ag, $u, 'running'); return $u; };
+    $ask = function () use ($new, $say, $ag) { $u = $new(); return $say($ag, $u, 'needs_approval') === '200' ? $u : ''; };
+    $u = $ask(); $r = []; foreach (['queued', 'running', 'completed', 'cancelled'] as $s) $r[] = $say($ag, $u, $s);
+    t($r === [$P, $P, $P, $P] && $st($u)['status'] === 'needs_approval' && $st($u)['output'] === 'Draft', "$ag: while waiting for approval no callback can move the task on or replace the draft");
+    $u = $ask(); $r = [$say($ag, $u, 'failed'), $say($ag, $u, 'completed'), $say($ag, $u, 'running'), $say($ag, $u, 'queued'), $say($ag, $u, 'needs_approval'), $say($ag, $u, 'cancelled'), $say($ag, $u, 'failed'), $say($ag, $u, 'completed')];
+    t($r === ['200', $P, $P, $P, $P, $P, '200', $P] && $st($u)['status'] === 'failed' && $st($u)['output'] === 'Draft', "$ag: needs_approval → failed: nothing but a repeated failure is accepted until an administrator presses Retry");
+    $x = $press($u); $r = [$say($ag, $u, 'running'), $say($ag, $u, 'completed')]; t($x === 200 && $r === ['200', '200'], "$ag: …after Retry the new run can complete");
+    $u = $ask(); $say($ag, $u, 'failed'); $press($u); $say($ag, $u, 'running'); $say($ag, $u, 'needs_approval'); $r = $say($ag, $u, 'completed'); $decide('root', $idOf($u), 'approve', 'ok'); t($r === $P && $say($ag, $u, 'completed') === '200', "$ag: …and if the new run asks again it needs approval again");
+    $u = $ask(); $decide('root', $idOf($u), 'changes', 'please rewrite'); $r = [$say($ag, $u, 'completed'), $say($ag, $u, 'running'), $say($ag, $u, 'completed'), $say($ag, $u, 'failed'), $say($ag, $u, 'completed'), $say($ag, $u, 'running'), $say($ag, $u, 'completed')];
+    t($r === [$P, '200', $P, '200', $P, '200', $P], "$ag: Request changes → completed is refused directly and after running or failed");
+    $r = [$say($ag, $u, 'needs_approval', ['output' => 'Draft 2']), $say($ag, $u, 'completed')]; $decide('root', $idOf($u), 'approve', 'good'); $r[] = $say($ag, $u, 'completed'); t($r === ['200', $P, '200'], "$ag: …the revised result completes only after a second approval");
+    $u = $ask(); $decide('root', $idOf($u), 'changes', 'please rewrite'); $say($ag, $u, 'failed'); $x = $press($u); $r = [$say($ag, $u, 'running'), $say($ag, $u, 'completed'), $say($ag, $u, 'needs_approval')]; $decide('root', $idOf($u), 'approve', 'ok'); $r[] = $say($ag, $u, 'completed');
+    t($x === 200 && $r === ['200', $P, '200', '200'], "$ag: Request changes survives Retry: the new result still needs approval");
+    $u = $ask(); $decide('root', $idOf($u), 'approve', 'ok'); $r = [$say($ag, $u, 'running'), $say($ag, $u, 'completed'), $say($ag, $u, 'completed'), $say($ag, $u, 'failed')]; t($r === ['200', '200', '200', '409:already_completed'], "$ag: Approve → completed works as before, repeating it is accepted, completed stays final");
+    $u = $ask(); $decide('root', $idOf($u), 'approve', 'ok'); $r = [$say($ag, $u, 'failed'), $say($ag, $u, 'completed')]; $v = $new(); $r[] = $say($ag, $v, 'failed'); $r[] = $say($ag, $v, 'completed'); t($r === ['200', '200', '200', '200'], "$ag: failed → completed stays possible when approved, or when approval was never requested");
+    $u = $ask(); $decide('root', $idOf($u), 'reject', 'not this'); $r = [$say($ag, $u, 'completed'), $say($ag, $u, 'running'), $say($ag, $u, 'needs_approval')]; t($r === ['409:cancelled', '409:cancelled', '409:cancelled'] && $st($u)['status'] === 'cancelled', "$ag: a rejected task stays closed, with the same answer as before");
+    // tasks the workflow created itself (no Command Center entry, so no Retry button: asking a person again is the way on)
+    $own = function () use ($say, $ag) { $u = 'm3-own-' . bin2hex(random_bytes(6)); $say($ag, $u, 'needs_approval', ['title' => 'Own task']); return $u; };
+    $dec2 = fn(string $u, string $d) => $web('root', 'POST', '/ai-employees/decide', ['id' => (int)$tk($u)['id'], 'decision' => $d, 'note' => 'n1n'])['code'];
+    $u = $own(); $r = [$say($ag, $u, 'completed'), $say($ag, $u, 'running'), $say($ag, $u, 'queued')]; $v = $own(); $r[] = $say($ag, $v, 'failed'); $r[] = $say($ag, $v, 'completed'); $r[] = $say($ag, $v, 'running'); $r[] = $say($ag, $v, 'completed'); $w = $own(); $r[] = $say($ag, $w, 'cancelled'); $r[] = $say($ag, $w, 'running'); $r[] = $say($ag, $w, 'completed');
+    t($r === [$P, $P, $P, '200', $P, '200', $P, '200', '200', $P], "$ag: a task the workflow created itself cannot be completed around its own approval request (directly, via failed, via cancelled)");
+    $r = [$say($ag, $v, 'needs_approval'), $dec2($v, 'approve')]; $x = $own(); $r[] = $dec2($x, 'reject'); $r[] = $say($ag, $x, 'running'); $r[] = $say($ag, $x, 'completed'); t($r === ['200', 200, 200, '200', $P] && $st($v)['status'] === 'completed' && $st($x)['status'] !== 'completed', "$ag: …asking a person again and being approved works; a rejected one cannot be completed");
+}
+// direct manipulation, visibility, permissions
+$u = $mkNora('M3 fields'); $say('nora-ai-csr', $u, 'needs_approval'); $r = $report(['agent' => 'nora-ai-csr', 'external_id' => $u, 'status' => 'completed', 'output' => 'x', 'execution_id' => 'e', 'decision' => 'approved', 'decided_by' => $U['root'], 'retry_only' => false, 'approval_open' => 0]); $say('nora-ai-csr', $u, 'failed'); $r2 = $report(['agent' => 'nora-ai-csr', 'external_id' => $u, 'status' => 'completed', 'output' => 'x', 'execution_id' => 'e', 'decision' => 'approved']);
+t($r['code'] === 409 && $r2['code'] === 409 && $st($u)['decision'] === 'pending', 'a callback cannot grant itself the approval by sending decision, decided_by or similar fields');
+$g = $report(['agent' => 'nora-ai-csr', 'action' => 'get', 'external_id' => $u]); $pg = $web('root', 'GET', '/ai-employees/task?id=' . (int)$tk($u)['id']); t($g['json']['task']['decision'] === null && $g['json']['task']['status'] === 'failed' && $pg['code'] === 200 && !str_contains($pg['body'], '"decision":"pending"'), 'the internal marker is not shown: action=get and the task page still report "no decision"');
+$a1 = $press($u, 'agA'); $a2 = $press($u, 'mgrA'); t($a1 === 403 && $st($u)['status'] === 'failed', 'Retry needs the same permission as before: a plain agent is refused (403; manager ' . $a2 . ')');
+if ($st($u)['status'] === 'failed') $press($u); $q = $post('adm', ['instruction' => 'M3 own task', 'agent_id' => $SALES])['json']['command']; $say('fx-sales', $q['uuid'], 'needs_approval'); $r = $web('adm', 'POST', '/ai-employees/command/decide', ['id' => (int)$q['id'], 'decision' => 'approve']); $s0 = $st($q['uuid'])['status']; t($r['code'] !== 200 && $s0 === 'needs_approval', 'four eyes: the submitter still cannot approve their own task');
+$sx = $one1(['kind' => 'completed', 'external_id' => $u, 'event_id' => $ev(), 'output' => 'late signed', 'execution_id' => 'x1', 'workflow_id' => 'w1'], (string)time()); $pdo->exec("UPDATE ai_agent_tasks SET status='failed', decision='pending' WHERE external_id=" . $pdo->quote($u)); $r = $cbSend($P_REQ, $sx['body'], $sx['headers']); t($r['code'] === 409 && ($r['json']['reason'] ?? '') === 'approval_pending' && $st($u)['status'] === 'failed', 'a late callback with a perfectly valid HMAC signature is refused as well');
+$pdo->exec("UPDATE ai_agent_tasks SET decision='bogus' WHERE external_id=" . $pdo->quote($u)); t($say('nora-ai-csr', $u, 'completed') === $P, 'an unknown value in the decision column counts as not approved');
+$u = $mkNora('M3 undeliverable'); $say('nora-ai-csr', $u, 'needs_approval'); $m = new ReflectionMethod('App\Services\AiTaskCommandService', 'fail'); $m->invoke(null, $cmdRow($u), 'Could not reach n8n', null); t($st($u)['status'] === 'failed' && $say('nora-ai-csr', $u, 'completed') === $P, 'a failure recorded by the Inbox itself (delivery gave up) keeps the approval owed too');
+// L3: a delivery failure that is reported after an administrator cancelled the task must not turn it into "failed"
+$u = $mkNora('L3 cancelled during delivery'); $snap = $cmdRow($u);   // the row as the delivery worker saw it, before the cancel
+$cx = $web('adm', 'POST', '/ai-employees/command/cancel', ['id' => $snap['id']]);
+$evN = fn() => (int)$one('SELECT COUNT(*) FROM ai_agent_events e JOIN ai_agent_tasks t ON t.id=e.task_id WHERE t.external_id=?', [$u]);
+$e0 = $evN();
+$m = new ReflectionMethod('App\Services\AiTaskCommandService', 'fail'); $m->invoke(null, $snap, 'n8n rejected the task: HTTP 400', 400);
+$g = \App\Services\AiTaskCommandService::get((int)$snap['id']);
+t($cx['code'] === 200 && (string)$cmdRow($u)['status'] === 'cancelled' && (string)$cmdRow($u)['dispatch_status'] !== 'failed', 'L3: a delivery failure after cancel leaves the task cancelled');
+t($st($u)['status'] === 'cancelled', 'L3: the agent task stays cancelled too');
+t($g['status'] === 'cancelled' && ($g['can']['retry'] ?? true) === false && $web('adm', 'POST', '/ai-employees/command/retry', ['id' => $snap['id']])['code'] === 422, 'L3: Retry stays unavailable');
+t($evN() === $e0, 'L3: no "failed" event is generated');
+$u2 = $mkNora('L3 normal failure'); $m->invoke(null, $cmdRow($u2), 'n8n rejected the task: HTTP 400', 400);
+t((string)$cmdRow($u2)['status'] === 'failed' && $st($u2)['status'] === 'failed', 'L3: a queued task still fails normally (control)');
+// L4: the exact repeat of a signed callback that was refused with 409 gets the same 409, never "200 duplicate"
+$u = $mkNora('L4 waiting for approval'); $say('nora-ai-csr', $u, 'needs_approval');
+$sx = $one1(['kind' => 'completed', 'external_id' => $u, 'event_id' => $ev(), 'output' => 'early', 'execution_id' => 'x-l4', 'workflow_id' => 'w-l4'], (string)time());
+$rows0 = $replays();
+$r1 = $cbSend($P_REQ, $sx['body'], $sx['headers']); $r2 = $cbSend($P_REQ, $sx['body'], $sx['headers']);
+t($r1['code'] === 409 && $r2['code'] === 409 && $r1['body'] === $r2['body'] && !isset($r2['json']['duplicate']), 'L4: the same signed 409 callback twice → 409 both times');
+t($replays() === $rows0 && $st($u)['status'] === 'needs_approval', 'L4: refused callbacks leave no replay row and change nothing');
+$okTask = $mkNora('L4 successful callback'); $ok = $one1(['kind' => 'running', 'external_id' => $okTask, 'event_id' => $ev()], (string)time());
+$a = $cbSend($P_REQ, $ok['body'], $ok['headers']); $b = $cbSend($P_REQ, $ok['body'], $ok['headers']);
+t($a['code'] === 200 && $b['code'] === 200 && ($b['json']['duplicate'] ?? false) === true, 'L4: a successful callback followed by its exact replay → 200 duplicate:true');
+// L5: Nora AI acts on her own tasks and feed only
+$salesSlug = (string)$one('SELECT slug FROM ai_agents WHERE id=?', [$SALES]);
+$evTo = fn(int $to) => (int)$one('SELECT COUNT(*) FROM ai_agent_events WHERE to_agent_id=?', [$to]);
+$noraId = (int)$one("SELECT id FROM ai_agents WHERE slug='nora-ai-csr'");
+$e0 = $evTo($SALES); $r = $report(['agent' => 'nora-ai-csr', 'action' => 'log', 'message' => 'handing over to sales', 'to_agent' => $salesSlug]);
+t($r['code'] === 403 && ($r['json']['reason'] ?? '') === 'cross_agent' && $evTo($SALES) === $e0, 'L5: Nora cannot create a hand-off line in another employee\'s feed');
+$r = $report(['agent' => 'nora-ai-csr', 'action' => 'log', 'message' => 'a plain note']); t($r['code'] === 200, 'L5: Nora can still write her own log lines');
+$r = $report(['agent' => $salesSlug, 'action' => 'log', 'message' => 'hand over to Nora', 'to_agent' => 'nora-ai-csr']);
+t($r['code'] === 200 && $evTo($noraId) >= 1, 'L5: other employees keep their hand-offs (Sales → Nora still works)');
+$report(['agent' => $salesSlug, 'external_id' => 'l5-sales-parent', 'title' => 'Sales task', 'status' => 'running']);
+$parentId = (int)$one('SELECT id FROM ai_agent_tasks WHERE external_id=?', ['l5-sales-parent']);
+$pe0 = (int)$one('SELECT COUNT(*) FROM ai_agent_events WHERE task_id=?', [$parentId]);
+$n = $mkNora('L5 foreign parent');
+$r = $report(['agent' => 'nora-ai-csr', 'external_id' => $n, 'status' => 'running', 'parent' => ['agent' => $salesSlug, 'external_id' => 'l5-sales-parent']]);
+t($r['code'] === 403 && ($r['json']['reason'] ?? '') === 'cross_agent' && (int)$one('SELECT COUNT(*) FROM ai_agent_events WHERE task_id=?', [$parentId]) === $pe0 && ($st($n)['status'] ?? '') === 'queued', 'L5: Nora cannot write an event against another employee\'s parent task (nothing stored)');
+$n2 = $mkNora('L5 own parent'); $n3 = $mkNora('L5 own child'); $report(['agent' => 'nora-ai-csr', 'external_id' => $n2, 'status' => 'running']);
+$r = $report(['agent' => 'nora-ai-csr', 'external_id' => $n3, 'status' => 'running', 'parent' => ['agent' => 'nora-ai-csr', 'external_id' => $n2]]); t($r['code'] === 200, 'L5: a parent that is Nora\'s own task is still fine');
+$conv = (int)$one('SELECT MIN(id) FROM conversations');
+$n4 = $mkNora('L5 conversation'); $r = $report(['agent' => 'nora-ai-csr', 'external_id' => $n4, 'status' => 'running', 'conversation_id' => $conv ?: 1]);
+t($r['code'] === 422 && ($r['json']['reason'] ?? '') === 'conversation_not_allowed' && $one('SELECT conversation_id FROM ai_agent_tasks WHERE external_id=?', [$n4]) === null, 'L5: Nora cannot attach a task to a conversation');
+$n5 = $mkNora('L5 unrouted command'); $pdo->prepare("UPDATE ai_task_requests SET agent_id=NULL, dispatch_status='sent' WHERE command_uuid=?")->execute([$n5]);
+$r = $report(['agent' => 'nora-ai-csr', 'external_id' => $n5, 'status' => 'running']);
+t($r['code'] === 403 && ($r['json']['reason'] ?? '') === 'not_assigned_to_agent' && $one('SELECT agent_id FROM ai_task_requests WHERE command_uuid=?', [$n5]) === null, 'L5: Nora cannot adopt a shared (NULL-agent) command');
+// L7: Nora's webhook is .env only and can never be saved as a shared webhook on the Settings page
+$noraUrl = (string)getenv('N8N_NORA_TASKS_WEBHOOK_URL'); $sv = fn(string $k) => (string)$one('SELECT svalue FROM settings WHERE skey=?', [$k]);
+$saveSetting = fn(string $field, string $value, array $more = []) => http('POST', "$APP/integrations/n8n/connection", ['jar' => $S['root']['jar'], 'form' => ['_csrf' => $S['root']['csrf'], 'field' => $field, 'value' => $value, 'confirm_queue' => '1'] + $more]);
+$a0 = $sv('n8n_ai_tasks_url'); $other = "http://127.0.0.1:$PN/ai-tasks-l7";
+$saveSetting('ai_tasks_url', $other); t($sv('n8n_ai_tasks_url') === $other, 'L7 (control): an ordinary AI-task webhook URL can still be saved on the Settings page');
+$saveSetting('ai_tasks_url', '', ['reset' => '1']); t($sv('n8n_ai_tasks_url') === $a0, 'L7 (control): and removed again');
+$saveSetting('ai_tasks_url', $noraUrl); t($noraUrl !== '' && $sv('n8n_ai_tasks_url') === $a0, 'L7: the Nora webhook URL is refused in the shared AI-task webhook field');
+$saveSetting('ai_tasks_url', $noraUrl . '/'); t($sv('n8n_ai_tasks_url') === $a0, 'L7: also with a trailing slash');
+$S7 = 'App\\Services\\AiTaskCommandService';
+t($S7::isNoraEndpoint($noraUrl) && $S7::isNoraEndpoint($noraUrl . '/') && !$S7::isNoraEndpoint($other) && !$S7::isNoraEndpoint('') && $S7::noraWebhookConfigured(), 'L7: isNoraEndpoint() (also used for the message webhook field) recognises exactly Nora\'s webhook');
+$page = http('GET', "$APP/integrations/n8n", ['jar' => $S['root']['jar']])['body'];
+t(str_contains($page, '>N8N_NORA_TASKS_WEBHOOK_URL</code>') && str_contains($page, 'read-only here') && !str_contains($page, $noraUrl), 'L7: the Settings page shows that Nora\'s webhook is .env only, without its value');
+// L6: recording links of Nora AI are signed with a server-derived key; the shared secret never opens them; other employees are unchanged
+$S6 = 'App\\Services\\AiTaskCommandService';
+$rn = $post('adm', ['instruction' => '', 'agent_id' => $NORA], [$ogg, 'audio/ogg', 'instruction.ogg']); $un = $rn['json']['command']['uuid'] ?? ''; $created[] = $un;
+$rs = $post('adm', ['instruction' => '', 'agent_id' => $SALES], [$ogg, 'audio/ogg', 'instruction.ogg']); $us = $rs['json']['command']['uuid'] ?? ''; $created[] = $us;
+$dl = fn(string $url) => http('GET', $url);
+t($rn['code'] === 200 && ($rn['json']['command']['input_type'] ?? '') === 'voice', 'L6: a voice task for Nora is accepted');
+t($dl($S6::audioUrl($un, null, true))['code'] === 200 && str_starts_with($dl($S6::audioUrl($un, null, true))['body'], 'OggS'), 'L6: Nora\'s recording downloads with the Nora-specific signed link');
+t($dl($S6::audioUrl($un))['code'] === 404, 'L6: a link signed with the shared secret does not open Nora\'s recording');
+t($dl($S6::audioUrl($un, time() - 10, true))['code'] === 404, 'L6: an expired Nora link is refused (expiry unchanged)');
+t($dl(preg_replace('/sig=[0-9a-f]+/', 'sig=' . str_repeat('0', 64), $S6::audioUrl($un, null, true)))['code'] === 404, 'L6: a tampered Nora link is refused');
+t($dl($S6::audioUrl($us))['code'] === 200 && $dl($S6::audioUrl($us, time() - 10))['code'] === 404, 'L6: Sales (any other employee) keeps the shared-secret link and its expiry');
+t($dl($S6::audioUrl($us, null, true))['code'] === 404, 'L6: the Nora key does not open anybody else\'s recording');
+$pn = $S6::payload($cmdRow($un))['task']['audio_url'] ?? ''; parse_str((string)parse_url($pn, PHP_URL_QUERY), $q6);
+t($pn !== '' && $pn === $S6::audioUrl($un, (int)($q6['exp'] ?? 0), true) && $pn !== $S6::audioUrl($un, (int)($q6['exp'] ?? 0)), 'L6: the link n8n receives for Nora is the Nora-signed one, not the shared-secret one');
+$ps = $S6::payload($cmdRow($us))['task']['audio_url'] ?? ''; parse_str((string)parse_url($ps, PHP_URL_QUERY), $q7);
+t($ps === $S6::audioUrl($us, (int)($q7['exp'] ?? 0)), 'L6: the link for another employee is still the shared-secret one');
+putenv('APP_KEY=short'); $weak = $S6::audioUrl($un, null, true); $weakPl = $S6::payload($cmdRow($un))['task']; putenv('APP_KEY=' . $env['APP_KEY']);
+t($weak === '' && array_key_exists('audio_url', $weakPl) && $weakPl['audio_url'] === null, 'L6: without a strong APP_KEY Nora gets no link at all (fail closed)');
+// L2: a callback is bound to the CURRENT run of a Command Center task (the signed X-Awan-Event-Id is the id of the run that started the execution)
+$u = $mkNora('L2 old run'); $c0 = $cmdRow($u); $ev1 = $S6::currentEventIds($c0)[0];
+$sf = $one1(['kind' => 'failed', 'external_id' => $u, 'event_id' => $ev1, 'error' => 'run 1 failed', 'execution_id' => 'l2-exec-1', 'workflow_id' => 'l2-wf'], (string)time());
+$r = $cbSend($P_REQ, $sf['body'], $sf['headers']); t($r['code'] === 200 && ($st($u)['status'] ?? '') === 'failed', 'L2: run 1 reports its failure with its own event id');
+$rt = $web('adm', 'POST', '/ai-employees/command/retry', ['id' => $c0['id']]); $c1 = $cmdRow($u); $ev2 = $S6::currentEventIds($c1)[0];
+t($rt['code'] === 200 && (int)$c1['run'] === 2 && $ev2 !== $ev1 && ($st($u)['status'] ?? '') === 'queued', 'L2: Retry starts run 2 with a new event id');
+$late = $one1(['kind' => 'completed', 'external_id' => $u, 'event_id' => $ev1, 'output' => 'late result of run 1', 'execution_id' => 'l2-exec-1', 'workflow_id' => 'l2-wf'], (string)time());
+$rows0 = $replays(); $r = $cbSend($P_REQ, $late['body'], $late['headers']); $r2 = $cbSend($P_REQ, $late['body'], $late['headers']);
+t($r['code'] === 409 && ($r['json']['reason'] ?? '') === 'stale_run' && $r2['code'] === 409 && ($st($u)['status'] ?? '') === 'queued' && ($st($u)['output'] ?? null) === null && $replays() === $rows0, 'L2: a late callback of run 1 is refused after the Retry (twice the same 409; nothing stored, no replay row)');
+$cur = $one1(['kind' => 'running', 'external_id' => $u, 'event_id' => $ev2], (string)time()); $r = $cbSend($P_REQ, $cur['body'], $cur['headers']);
+t($r['code'] === 200 && ($st($u)['status'] ?? '') === 'running', 'L2: the callback of the current run (run 2) is accepted');
+$ux = $mkNora('L2 other task'); $foreign = $one1(['kind' => 'running', 'external_id' => $ux, 'event_id' => $S6::currentEventIds($c1)[0]], (string)time());
+$r = $cbSend($P_REQ, $foreign['body'], $foreign['headers']); t($r['code'] === 409 && ($r['json']['reason'] ?? '') === 'stale_run' && ($st($ux)['status'] ?? '') === 'queued', 'L2: an event id that belongs to another task is refused');
+$ud = $mkNora('L2 decision'); $say('nora-ai-csr', $ud, 'needs_approval'); $web('root', 'POST', '/ai-employees/command/decide', ['id' => $idOf($ud), 'decision' => 'approve', 'note' => 'ok']);
+$ids = $S6::currentEventIds($cmdRow($ud)); $dd = $one1(['kind' => 'running', 'external_id' => $ud, 'event_id' => $ids[1] ?? 'missing-decision-id'], (string)time());
+$r = $cbSend($P_REQ, $dd['body'], $dd['headers']); t(count($ids) === 2 && $r['code'] === 200, 'L2: the decision event id of this run is accepted too (n8n continues after an approval with it)');
+t($CBA::isStaleRun(['external_id' => $ud], 'zzzzzzzz-not-this-run') === true && $CBA::isStaleRun(['external_id' => $ud], $ids[0]) === false && $CBA::isStaleRun(['external_id' => 'not-a-command-task'], 'zzzzzzzz') === false && $CBA::isStaleRun([], 'zzzzzzzz') === false, 'L2: isStaleRun() binds Command Center tasks only');
+// L2 (final gap): the recovery callback (Report Stuck Failed) is contract v2 = it names the run it recovers; that run id is covered by the HMAC (10th signed field)
+$rd = $mkNora('L2 recovery'); $rc0 = $cmdRow($rd); $rr1 = $S6::currentEventIds($rc0)[0];
+$mkRec = fn(string $uuid, ?string $run, ?string $tsx = null) => $one1(['kind' => 'stuck', 'external_id' => $uuid, 'event_id' => '', 'error' => 'The run stopped before finishing. Use Retry to run the task again.'] + ($run !== null ? ['run_event_id' => $run] : []), $tsx ?? (string)time());
+$v2legacy = $mkRec($rd, null);
+$rows0 = $replays(); $r = $cbSend($P_REQ, $v2legacy['body'], $v2legacy['headers']); $r2 = $cbSend($P_OPT, $v2legacy['body'], $v2legacy['headers']);
+t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'missing_run_id' && $r2['code'] === 401 && ($r2['json']['reason'] ?? '') === 'missing_run_id' && ($st($rd)['status'] ?? '') === 'queued' && $replays() === $rows0, 'L2 v2: a recovery callback WITHOUT a run id (old v1 form) is refused in required and optional mode (401 missing_run_id), nothing changes');
+$bad = $mkRec($rd, 'bad id!'); $r = $cbSend($P_REQ, $bad['body'], $bad['headers']);
+t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'invalid_run_id' && ($st($rd)['status'] ?? '') === 'queued', 'L2 v2: a malformed run id is refused (401 invalid_run_id)');
+$noHdr = $mkRec($rd, 'cbtest-rc'); unset($noHdr['headers']['X-Awan-Run-Event-Id']); $r = $cbSend($P_REQ, $noHdr['body'], $noHdr['headers']);
+t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'missing_run_id', 'L2 v2: version 2 without the X-Awan-Run-Event-Id header is refused (401 missing_run_id)');
+$tam = $mkRec($rd, 'cbtest-rc'); $tam['headers']['X-Awan-Run-Event-Id'] = $S6::currentEventIds($cmdRow($mkNora('L2 recovery other')))[0]; $r = $cbSend($P_REQ, $tam['body'], $tam['headers']);
+t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'invalid_signature' && ($st($rd)['status'] ?? '') === 'queued', 'L2 v2: a tampered run id (another valid id in the header) is refused by the HMAC (401 invalid_signature)');
+$tam2 = $mkRec($rd, 'cbtest-rc'); $tam2['headers']['X-Awan-Callback-Signature'] = 'v1=' . substr($tam2['headers']['X-Awan-Callback-Signature'], 3); $r = $cbSend($P_REQ, $tam2['body'], $tam2['headers']);
+t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'malformed_signature', 'L2 v2: a v2 signature sent with the v1 prefix is refused (malformed_signature)');
+$dwn = $mkRec($rd, 'cbtest-rc'); unset($dwn['headers']['X-Awan-Callback-Version']); $r = $cbSend($P_REQ, $dwn['body'], $dwn['headers']);
+t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'missing_run_id' && ($st($rd)['status'] ?? '') === 'queued', 'L2 v2: dropping the version header does not downgrade the request to the old form (refused)');
+$vx = $mkRec($rd, 'cbtest-rc'); $vx['headers']['X-Awan-Callback-Version'] = '3'; $r = $cbSend($P_REQ, $vx['body'], $vx['headers']);
+t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'unsupported_contract_version', 'L2 v2: an unknown contract version is refused');
+$nrm = $one1(['kind' => 'running', 'external_id' => $rd, 'event_id' => $rr1], (string)time()); $nrm['headers']['X-Awan-Callback-Version'] = '2'; $nrm['headers']['X-Awan-Run-Event-Id'] = $rr1; $r = $cbSend($P_REQ, $nrm['body'], $nrm['headers']);
+t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'invalid_contract_version' && ($st($rd)['status'] ?? '') === 'queued', 'L2 v2: contract v2 is for the recovery callback only (a running callback with v2 headers is refused)');
+// stale: the task fails in run 1, an admin retries (run 2), and the late run-1 recovery arrives
+$sf1 = $one1(['kind' => 'failed', 'external_id' => $rd, 'event_id' => $rr1, 'error' => 'run 1 failed', 'execution_id' => 'l2r-exec-1', 'workflow_id' => 'l2r-wf'], (string)time()); $r = $cbSend($P_REQ, $sf1['body'], $sf1['headers']);
+$web('adm', 'POST', '/ai-employees/command/retry', ['id' => $rc0['id']]); $rc1 = $cmdRow($rd); $rr2 = $S6::currentEventIds($rc1)[0];
+$stale = $mkRec($rd, $rr1); $rows0 = $replays(); $r = $cbSend($P_REQ, $stale['body'], $stale['headers']); $r2 = $cbSend($P_OPT, $stale['body'], $stale['headers']);
+t((int)$rc1['run'] === 2 && $r['code'] === 409 && ($r['json']['reason'] ?? '') === 'stale_run' && $r2['code'] === 409 && ($st($rd)['status'] ?? '') === 'queued' && $replays() === $rows0, 'L2 v2: a recovery callback of the PREVIOUS run is refused after the Retry (409 stale_run, twice; the new run is not touched, no replay row)');
+$cur = $mkRec($rd, $rr2); $r = $cbSend($P_REQ, $cur['body'], $cur['headers']);
+t($r['code'] === 200 && ($st($rd)['status'] ?? '') === 'failed', 'L2 v2: a recovery callback with the CURRENT run id is accepted and fails the task');
+$r = $cbSend($P_REQ, $cur['body'], $cur['headers']); t($r['code'] === 200 && ($r['json']['duplicate'] ?? false) === true, 'L2 v2: the exact repeat of an accepted recovery callback is a duplicate (200, not processed again)');
+$old = $mkRec($mkNora('L2 recovery foreign'), $rr2); $r = $cbSend($P_OPT, $old['body'], $old['headers']);
+t($r['code'] === 409 && ($r['json']['reason'] ?? '') === 'stale_run', 'L2 v2: a run id that belongs to another task is refused');
+$ur = $mkNora('L2 recovery decision'); $say('nora-ai-csr', $ur, 'needs_approval'); $web('root', 'POST', '/ai-employees/command/decide', ['id' => $idOf($ur), 'decision' => 'approve', 'note' => 'ok']);
+$uids = $S6::currentEventIds($cmdRow($ur)); $say('nora-ai-csr', $ur, 'running'); $dr = $mkRec($ur, $uids[1] ?? 'missing-decision-id'); $r = $cbSend($P_REQ, $dr['body'], $dr['headers']);
+t(count($uids) === 2 && $r['code'] === 200 && ($st($ur)['status'] ?? '') === 'failed', 'L2 v2: the decision event id of the current run is a valid run id for the recovery callback');
+// M3 is untouched: the failed task needs an explicit Retry, and the recovery cannot reopen anything
+$web('adm', 'POST', '/ai-employees/command/retry', ['id' => $idOf($ur)]); t(($st($ur)['status'] ?? '') === 'queued' && (int)$cmdRow($ur)['run'] === 2, 'L2 v2 / M3: a task failed by the recovery callback is retried only by an explicit administrator Retry');
+t($CBSIG::callbackSigningString('1700000000', $CBSIG::callbackFields(['agent' => 'nora-ai-csr', 'external_id' => 'T-1', 'status' => 'failed', 'error' => 'boom'], '', 'run-0000001')) === "v2-callback\n1700000000\n\nnora-ai-csr\nT-1\nfailed\n\n\nboom\nrun-0000001", 'L2 v2: the signing text is the 9 fields with the v2 tag and the run id as 10th field');
+$fv2 = $CBSIG::callbackFields(['agent' => 'nora-ai-csr', 'external_id' => 'T-1', 'status' => 'failed', 'error' => 'boom'], '', 'run-0000001'); $sg2 = $CBSIG::signCallback($CBK, '1700000000', $fv2);
+t(str_starts_with($sg2, 'v2=') && $sg2 === 'v2=' . hash_hmac('sha256', "v2-callback\n1700000000\n\nnora-ai-csr\nT-1\nfailed\n\n\nboom\nrun-0000001", $CBK) && $CBSIG::verifyCallback($CBK, '1700000000', $sg2, $fv2, 1700000000) === '' && $CBSIG::verifyCallback($CBK, '1700000000', $sg2, ['run_event_id' => 'run-0000002'] + $fv2, 1700000000) === 'invalid_signature' && $CBSIG::verifyCallback($CBK, '1700000000', $sg2, $CBSIG::callbackFields(['agent' => 'nora-ai-csr', 'external_id' => 'T-1', 'status' => 'failed', 'error' => 'boom'], ''), 1700000000) === 'malformed_signature', 'L2 v2: v2= + HMAC over the v2 text; another run id or the v1 reading of the same signature never verifies');
+// The real recovery nodes of a Master draft export (N8N_RECOVERY_DRAFT=<export.json>): their own JavaScript builds the requests, PHP verifies them. The Crypto node is emulated (node:crypto).
+$draftFile = (string)getenv('N8N_RECOVERY_DRAFT');
+if ($draftFile === '' || !is_file($draftFile)) echo "  SKIP N8N_RECOVERY_DRAFT is not set: the checks against the recovery nodes of the Master draft export were not run\n";
+else {
+    $draftReq = function (string $uuid, string $runEventId) use ($draftFile, $root, $CBK, $st): ?array {
+        $nowMs = time() * 1000; $rows = [['id' => 1, 'external_id' => $uuid, 'event_id' => $runEventId, 'state' => 'accepted', 'registered_at' => (string)($nowMs - 1000000)]];
+        $p = proc_open(['node', $root . '/tests/n8n_recovery_v2.js', '--emit', $draftFile], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp, $root);
+        fwrite($pp[0], json_encode(['key' => $CBK, 'rows' => $rows, 'now' => $nowMs, 'answer' => ['statusCode' => 200, 'body' => ['task' => ['status' => 'running']]]])); fclose($pp[0]);
+        $o = stream_get_contents($pp[1]); stream_get_contents($pp[2]); proc_close($p);
+        $j = json_decode($o, true); return is_array($j) && count($j) === 1 && ($j[0]['isStuck'] ?? false) ? $j[0] : null;
+    };
+    $dr1 = $mkNora('Draft recovery current'); $say('nora-ai-csr', $dr1, 'running'); $c = $cmdRow($dr1); $evCur = $S6::currentEventIds($c)[0];
+    $q = $draftReq($dr1, $evCur);
+    t($q !== null && ($q['headers']['X-Awan-Callback-Version'] ?? '') === '2' && ($q['headers']['X-Awan-Run-Event-Id'] ?? '') === $evCur && str_starts_with((string)($q['headers']['X-Awan-Callback-Signature'] ?? ''), 'v2='), 'draft: the registry event id of the task reaches the signer and the headers (version 2, run event id, v2= signature)');
+    $fq = $CBSIG::callbackFields($q['body'] ?? [], '', $evCur); t($q !== null && $CBSIG::callbackSigningString($q['headers']['X-Awan-Timestamp'], $fq) === $q['sign_input'] && $CBSIG::verifyCallback($CBK, $q['headers']['X-Awan-Timestamp'], $q['headers']['X-Awan-Callback-Signature'], $fq) === '', 'draft: the signing text and the HMAC the workflow code builds are exactly what PHP builds and verifies');
+    $r = $cbSend($P_REQ, $q['body'], $q['headers']);
+    t($r['code'] === 200 && ($st($dr1)['status'] ?? '') === 'failed', 'draft: the CURRENT run can still be recovered (headers reach the endpoint unchanged: 200, task failed)');
+    t(($q['known'][200] ?? null) === true && ($q['known'][409] ?? null) === true && ($q['known'][401] ?? null) === false, 'draft: Recovery Recorded treats 2xx and 409 as known results');
+    $r = $cbSend($P_REQ, $q['body'], $q['headers']); t($r['code'] === 200 && ($r['json']['duplicate'] ?? false) === true, 'draft: the same recovery request again is a duplicate');
+    $dr2 = $mkNora('Draft recovery stale'); $c0 = $cmdRow($dr2); $old = $S6::currentEventIds($c0)[0];
+    $sf = $one1(['kind' => 'failed', 'external_id' => $dr2, 'event_id' => $old, 'error' => 'run 1 failed', 'execution_id' => 'dr-exec-1', 'workflow_id' => 'dr-wf'], (string)time()); $cbSend($P_REQ, $sf['body'], $sf['headers']);
+    $web('adm', 'POST', '/ai-employees/command/retry', ['id' => $c0['id']]); $say('nora-ai-csr', $dr2, 'running'); $c1 = $cmdRow($dr2);
+    $qOld = $draftReq($dr2, $old); $rows0 = $replays(); $r = $cbSend($P_REQ, $qOld['body'], $qOld['headers']);
+    t((int)$c1['run'] === 2 && $r['code'] === 409 && ($r['json']['reason'] ?? '') === 'stale_run' && ($st($dr2)['status'] ?? '') === 'running' && $replays() === $rows0 && ($qOld['known'][409] ?? null) === true, 'draft: a recovery of the PREVIOUS run cannot fail the newer run (409 stale_run, the task keeps running, and n8n records 409 as a known result)');
+    $qNew = $draftReq($dr2, $S6::currentEventIds($c1)[0]); $r = $cbSend($P_REQ, $qNew['body'], $qNew['headers']);
+    t($r['code'] === 200 && ($st($dr2)['status'] ?? '') === 'failed', 'draft: the newer run itself is recovered with its own event id');
+    $qT = $draftReq($mkNora('Draft recovery tamper'), $old); $qT['headers']['X-Awan-Run-Event-Id'] = $evCur; $r = $cbSend($P_REQ, $qT['body'], $qT['headers']);
+    t($r['code'] === 401 && ($r['json']['reason'] ?? '') === 'invalid_signature', 'draft: a changed X-Awan-Run-Event-Id is refused by the HMAC');
+    $dr3 = $mkNora('Draft recovery approval'); $say('nora-ai-csr', $dr3, 'needs_approval'); $qA = $draftReq($dr3, $S6::currentEventIds($cmdRow($dr3))[0]); $r = $cbSend($P_REQ, $qA['body'], $qA['headers']);
+    t($r['code'] === 200 && $st($dr3)['decision'] === 'pending' && $say('nora-ai-csr', $dr3, 'completed') === $P, 'draft / M3: a recovery of a task that waits for approval leaves the approval owed; a late completed is still refused (approval_pending)');
+    // malformed registry event_id (fix 1): one bad row must not stop the other stuck tasks. Real batch through the workflow code, real endpoint.
+    $draftBatch = function (array $reg) use ($draftFile, $root, $CBK): array {   // $reg = [[external_id, event_id], …] in registry order
+        $nowMs = time() * 1000; $rows = []; foreach ($reg as $i => [$ext, $ev]) $rows[] = ['id' => $i + 1, 'external_id' => $ext, 'event_id' => $ev, 'state' => 'accepted', 'registered_at' => (string)($nowMs - 1000000)];
+        $p = proc_open(['node', $root . '/tests/n8n_recovery_v2.js', '--emit', $draftFile], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp, $root);
+        fwrite($pp[0], json_encode(['key' => $CBK, 'rows' => $rows, 'now' => $nowMs, 'answer' => ['statusCode' => 200, 'body' => ['task' => ['status' => 'running']]]])); fclose($pp[0]);
+        $o = stream_get_contents($pp[1]); stream_get_contents($pp[2]); proc_close($p);
+        $j = json_decode($o, true); return is_array($j) ? $j : [];
+    };
+    $mk = fn(string $label) => (function () use ($mkNora, $say, $cmdRow, $S6, $label) { $u = $mkNora($label); $say('nora-ai-csr', $u, 'running'); return [$u, $S6::currentEventIds($cmdRow($u))[0]]; })();
+    [$bA, $eA] = $mk('Batch A'); [$bB] = $mk('Batch B (bad id)'); [$bC, $eC] = $mk('Batch C'); [$bD] = $mk('Batch D (empty id)'); [$bE, $eE] = $mk('Batch E');
+    $out = $draftBatch([[$bA, $eA], [$bB, 'bad id!'], [$bC, $eC], [$bD, ''], [$bE, $eE]]);
+    t(array_column($out, 'external_id') === [$bA, $bC, $bE], 'draft / mixed batch: the workflow builds requests for the three valid tasks only (the malformed and the empty id are skipped, no exception)');
+    $pdo->exec("DELETE FROM rate_limits WHERE bucket LIKE 'n8n-cb-bad:%'"); $codes = []; $rep0 = $replays();
+    foreach ($out as $q) { $r = $cbSend($P_REQ, $q['body'], $q['headers']); $codes[] = $r['code']; }
+    t($codes === [200, 200, 200] && ($st($bA)['status'] ?? '') === 'failed' && ($st($bC)['status'] ?? '') === 'failed' && ($st($bE)['status'] ?? '') === 'failed', 'draft / mixed batch: the valid tasks are recovered (200, failed) although malformed rows are in the same batch');
+    t(($st($bB)['status'] ?? '') === 'running' && ($st($bD)['status'] ?? '') === 'running' && $replays() === $rep0 + 3, 'draft / mixed batch: the tasks with a malformed id are untouched (still running, no callback was sent for them)');
+    t((int)$one("SELECT COUNT(*) FROM rate_limits WHERE bucket LIKE 'n8n-cb-bad:%'") === 0, 'draft / mixed batch: no 401 was produced, the bad-signature limiter bucket is untouched');
+}
+// other agents are not touched by contract v2: a recovery-shaped callback of Hira / another employee needs no run id and no signature, also in required mode
+$ho = $mkNora('L2 v2 other agents'); // Nora task only to have a uuid; the agents below use their own external ids
+$r = $cbSend($P_REQ, ['agent' => 'hira-csr-agent', 'external_id' => 'hira-v2-1', 'title' => 'Hira task', 'status' => 'failed', 'error' => 'stopped']); t($r['code'] === 200, 'L2 v2: a Hira recovery-shaped callback (failed, no ids, no signature, no run id) is unaffected in required mode');
+$r = $cbSend($P_REQ, ['agent' => 'hira-csr-agent', 'external_id' => 'hira-v2-2', 'title' => 'Hira task', 'status' => 'failed', 'error' => 'stopped'], ['X-Awan-Callback-Version' => '2', 'X-Awan-Run-Event-Id' => 'bad id!']); t($r['code'] === 200, 'L2 v2: v2 headers on a Hira callback are ignored');
+$r = $cbSend($P_REQ, ['agent' => 'fx-sales', 'external_id' => 'sales-v2-1', 'title' => 'Sales task', 'status' => 'failed', 'error' => 'stopped']); t($r['code'] === 200, 'L2 v2: another employee\'s recovery-shaped callback is unaffected in required mode');
+$r = $cbSend($P_OFF, ['agent' => 'nora-ai-csr', 'external_id' => $ho, 'status' => 'failed', 'error' => 'stopped']); t($r['code'] === 200 && ($st($ho)['status'] ?? '') === 'failed', 'L2 v2: with the mode off (default) a Nora recovery callback needs neither signature nor run id, exactly as before');
+t($CBSIG::signCallback($CBK, '1700000000', $CBSIG::callbackFields(['agent' => 'nora-ai-csr', 'external_id' => 'T-1', 'status' => 'failed', 'error' => 'boom'], '')) === 'v1=' . hash_hmac('sha256', "v1-callback\n1700000000\n\nnora-ai-csr\nT-1\nfailed\n\n\nboom", $CBK), 'L2 v2: the v1 signing text and signature are unchanged');
+$u = $mkNora('M3 cancel'); $say('nora-ai-csr', $u, 'needs_approval'); $r = $web('adm', 'POST', '/ai-employees/command/cancel', ['id' => $idOf($u)]); t($r['code'] === 200 && $st($u)['status'] === 'cancelled', 'an administrator can still cancel a task that waits for approval');
+// races: $sql is written and held uncommitted while the callback, which has already read the old state, reaches its UPDATE
+$raceSql = function (string $u, string $sql, array $cb) use ($pdo, $admin, $tk, $async) { $pdo->beginTransaction(); $pdo->exec("UPDATE ai_agent_tasks SET $sql WHERE id=" . (int)$tk($u)['id']); $h = $async($cb)(); $w = false; for ($i = 0; $i < 60 && !$w; $i++) { $h['tick'](); usleep(150000); $w = (int)$admin->query("SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_state='LOCK WAIT'")->fetchColumn() > 0; } $pdo->commit(); return [$w, $h['end']()]; };
+$cb = fn(string $u, string $s) => ['agent' => 'nora-ai-csr', 'external_id' => $u, 'status' => $s] + ($s === 'completed' ? ['output' => 'Raced', 'execution_id' => 'r1'] : ($s === 'needs_approval' ? ['output' => 'Raced'] : []));
+foreach (['completed', 'running'] as $s) { $u = $mkNora("M3 race $s"); $say('nora-ai-csr', $u, $s === 'running' ? 'failed' : 'running'); [$w, $r] = $raceSql($u, "status='needs_approval', decision=NULL, output='Draft'", $cb($u, $s)); t($w && $r['code'] === 409 && $st($u)['status'] === 'needs_approval' && $st($u)['output'] === 'Draft', "race: $s arrives while the approval request is being written → refused, the request stands"); }
+$u = $mkNora('M3 race failed'); $say('nora-ai-csr', $u, 'running'); [$w, $r] = $raceSql($u, "status='needs_approval', decision=NULL", $cb($u, 'failed')); t($w && $r['code'] === 200 && $st($u)['decision'] === 'pending' && $say('nora-ai-csr', $u, 'completed') === $P, 'race: failed arrives while the approval request is being written → recorded, and the approval stays owed');
+$u = $mkNora('M3 race again'); $say('nora-ai-csr', $u, 'needs_approval'); [$w, $r] = $raceSql($u, "status='failed', decision='pending'", $cb($u, 'needs_approval')); t($w && ($r['code'] === 409 && $st($u)['status'] === 'failed'), 'race: a repeated request cannot reopen a task that has just failed while waiting');
+$u = $mkNora('M3 race changes'); $say('nora-ai-csr', $u, 'running'); [$w, $r] = $raceSql($u, "status='running', decision='changes'", $cb($u, 'completed')); t($w && $r['code'] === 409 && $st($u)['status'] === 'running', 'race: completed arrives while Request changes is being saved → refused');
+$u = $mkNora('M3 race retry'); $say('nora-ai-csr', $u, 'needs_approval'); $say('nora-ai-csr', $u, 'failed'); $h = $retryIn($idOf($u))(); $r = $say('nora-ai-csr', $u, 'completed'); $o = $h['end'](); t($o === 'retried' && ($r === $P ? $st($u)['status'] === 'queued' : $st($u)['status'] === 'completed'), "race: completed against Retry: accepted only if Retry came first ($r)");
+
+g('Follow-up M1: a deleted employee\'s tasks are never sent anywhere');
+$requeue = fn(string $uuid) => $pdo->exec("UPDATE ai_task_requests SET status='queued', dispatch_status='pending', dispatch_attempts=0, dispatch_locked_at=NULL, next_attempt_at=NOW() - INTERVAL 1 SECOND WHERE command_uuid=" . $pdo->quote($uuid));
+$noraRow = $all("SELECT * FROM ai_agents WHERE id=$NORA")[0]; $restore = function () use ($noraRow, $exec) { $exec('INSERT INTO ai_agents (`' . implode('`,`', array_keys($noraRow)) . '`) VALUES (' . implode(',', array_fill(0, count($noraRow), '?')) . ')', array_values($noraRow)); };
+$t1 = $mkNora('Confidential Nora instruction'); $t2 = $mkNora('Nora stale lock'); $t3 = $mkNora('Nora decision'); $report(['agent' => 'nora-ai-csr', 'external_id' => $t3, 'status' => 'needs_approval', 'output' => 'Draft']);
+$pdo->exec("UPDATE ai_agents SET status='paused' WHERE id=$NORA"); $decide('root', (int)$cmdRow($t3)['id'], 'approve', 'ok'); $apId = (int)$one('SELECT MAX(id) FROM ai_task_approvals'); $pdo->exec("UPDATE ai_agents SET status='active' WHERE id=$NORA");
+$other = (string)($post('adm', ['instruction' => 'Other employee', 'agent_id' => $SALES])['json']['command']['uuid'] ?? ''); $n8n('reset'); foreach ([$t1, $t2, $other] as $x) $requeue($x);
+$pdo->exec("UPDATE ai_task_requests SET dispatch_status='sending', dispatch_locked_at=NOW() - INTERVAL 1 HOUR WHERE command_uuid=" . $pdo->quote($t2));
+$pdo->exec("DELETE FROM ai_agents WHERE id=$NORA"); $cron(); $cron();
+t(!$log($t1) && !$log($t2) && count($log($other)) === 1, "Nora deleted: her queued task and one with a stale lock are sent to no webhook at all; another employee's task is still sent");
+t($cmdRow($t1)['status'] === 'queued' && $cmdRow($t1)['dispatch_status'] === 'pending' && (int)$cmdRow($t1)['dispatch_attempts'] === 0, '…they are not cancelled or failed and use no attempt');
+t(\App\Services\AiTaskCommandService::dispatchOne((int)$cmdRow($t1)['id']) === false && !$log($t1), '…and dispatchOne() itself refuses');
+t(!array_filter($n8n('log') ?: [], fn($d) => ($d['type'] ?? '') === 'ai.task.decision'), '…nor is a pending approval decision of hers sent' . ($one('SELECT COUNT(*) FROM ai_task_approvals WHERE id=?', [$apId]) ? '' : ' (deleted with the task)'));
+t(\App\Services\AiTaskCommandService::notifyOne($apId) === false && count(array_filter($n8n('log') ?: [], fn($d) => ($d['type'] ?? '') === 'ai.task.decision')) === 0, '…and notifyOne() itself refuses');
+$li = $listed($t1); t(str_contains((string)($li['info'] ?? ''), 'no longer exists') && ($li['can']['cancel'] ?? false) === true, 'the Command Center explains it and the task can be cancelled');
+$r = $web('adm', 'POST', '/ai-employees/command/cancel', ['id' => (int)$cmdRow($t2)['id']]); t($r['code'] === 200 && $cmdRow($t2)['status'] === 'cancelled', '…cancelling it works');
+$exec("INSERT INTO ai_agents (slug,name,role,department,platform,status,sort,created_at) VALUES ('nora-ai','Nora AI','Customer support','Customer Support','n8n','active',101,NOW())"); $n8n('reset'); $requeue($t1); $cron();
+t(!$log($t1), "a new employee that is merely called Nora AI does not inherit the held task"); $pdo->exec("DELETE FROM ai_agents WHERE slug='nora-ai'"); $restore();
+// race: deleted after the worker selected the task, before it claims it
+$t4 = $mkNora('Nora deleted mid-claim'); $n8n('reset'); $requeue($t4); $pdo->beginTransaction(); $pdo->exec("DELETE FROM ai_agents WHERE id=$NORA");
+$p = proc_open([$php, 'cron/process_webhooks.php'], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp, $root, $env); $w = false; for ($i = 0; $i < 60 && !$w; $i++) { usleep(150000); $w = (int)$admin->query("SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_state='LOCK WAIT'")->fetchColumn() > 0; }
+$pdo->commit(); stream_get_contents($pp[1]); stream_get_contents($pp[2]); proc_close($p);
+t($w && !$log($t4) && $cmdRow($t4)['status'] === 'queued', 'race: deleted between selecting and claiming → nothing is sent'); $restore();
+$t5 = $mkNora('Nora paused then deleted'); $pdo->exec("UPDATE ai_agents SET status='paused' WHERE id=$NORA"); $n8n('reset'); $requeue($t5); $cron(); $pdo->exec("DELETE FROM ai_agents WHERE id=$NORA"); $cron(); t(!$log($t5), 'paused first, deleted later: still sent nowhere'); $restore();
+$t6 = $mkNora('Nora is back'); t(array_column($log($t6), 'path') === ['/nora-tasks'], "with Nora's record in place her tasks go to her own webhook as before");
 
 g('Scope of this change');
 foreach (glob("$root/storage/ai-commands/*/*") ?: [] as $f) @unlink($f); foreach (glob("$root/storage/ai-commands/*") ?: [] as $d) @rmdir($d);

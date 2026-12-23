@@ -65,18 +65,38 @@ final class AiTaskCallbackAuth
         $sig = (string)$server['HTTP_X_AWAN_CALLBACK_SIGNATURE'];
         $ts = (string)($server['HTTP_X_AWAN_TIMESTAMP'] ?? '');
         $eid = (string)($server['HTTP_X_AWAN_EVENT_ID'] ?? '');
+        $ver = (string)($server['HTTP_X_AWAN_CALLBACK_VERSION'] ?? '');
+        $rid = (string)($server['HTTP_X_AWAN_RUN_EVENT_ID'] ?? '');
 
         if (AiTaskSignature::keyProblem() !== '') return ['respond' => [503, ['ok' => false, 'error' => 'Callback signature check is not configured on this server', 'reason' => 'hmac_not_configured']], 'claim' => null];
-        if ($eid !== '' && !preg_match('/^[A-Za-z0-9._:-]{8,100}$/', $eid)) return self::reject(401, 'invalid_event_id', 'Invalid event id');
-        // Contract: ONLY the recovery callback (Report Stuck Failed: status failed, no execution_id, no workflow_id) may come without an event id.
-        if ($eid === '' && !self::isRecoveryCallback($in)) return self::reject(401, 'invalid_event_id', 'An event id is required');
+        if (!in_array($ver, ['', '1', '2'], true)) return self::reject(401, 'unsupported_contract_version', 'Unsupported callback contract version');
+        $v2 = $ver === '2';
+        $idRule = '/^[A-Za-z0-9._:-]{8,100}$/';
+        if ($eid !== '' && !preg_match($idRule, $eid)) return self::reject(401, 'invalid_event_id', 'Invalid event id');
+        if ($v2) {
+            // Contract v2 exists for the recovery callback only. Its run identity is a SIGNED field (10th); the event-id header stays empty.
+            if (!self::isRecoveryCallback($in)) return self::reject(401, 'invalid_contract_version', 'Contract v2 is only for the recovery callback');
+            if ($eid !== '') return self::reject(401, 'invalid_event_id', 'A v2 recovery callback carries no event id');
+            if ($rid === '') return self::reject(401, 'missing_run_id', 'A run id is required');
+            if (!preg_match($idRule, $rid)) return self::reject(401, 'invalid_run_id', 'Invalid run id');
+        } elseif ($eid === '') {
+            // v1: every callback carries the event id of its run. The recovery callback (Report Stuck Failed) used to be the one exception; it now needs v2.
+            return self::isRecoveryCallback($in)
+                ? self::reject(401, 'missing_run_id', 'A recovery callback must name the run it recovers (callback contract v2)')
+                : self::reject(401, 'invalid_event_id', 'An event id is required');
+        }
 
-        $why = AiTaskSignature::verifyCallback(AiTaskSignature::key(), $ts, $sig, AiTaskSignature::callbackFields($in, $eid), $now);
+        $why = AiTaskSignature::verifyCallback(AiTaskSignature::key(), $ts, $sig, AiTaskSignature::callbackFields($in, $eid, $v2 ? $rid : null), $now);
         if ($why !== '') return self::reject(401, $why, 'Invalid callback signature');
 
         // authenticated: now the body must hold only what the signature covers
         $shape = AiTaskSignature::callbackShapeProblem($in);
         if ($shape !== '') return self::reject(422, $shape, $shape === 'invalid_status' ? 'status must be running, completed, needs_approval or failed' : 'The callback holds fields that are not covered by the signature');
+
+        // L2: the (signed) event id is the one of the run that started this execution; for a v2 recovery callback it is the (signed) run id. Only the CURRENT
+        // run of a Command Center task may report on it: after a Retry a late callback of the earlier run is refused, and so is an id that belongs to another task.
+        $bind = $v2 ? $rid : $eid;
+        if ($bind !== '' && self::isStaleRun($in, $bind)) return ['respond' => [409, ['ok' => false, 'error' => 'This callback belongs to an earlier run of the task. Stop the run.', 'reason' => 'stale_run']], 'claim' => null];
 
         $token = hash('sha256', 'callback|' . $sig);
         $claimed = self::claim($token);
@@ -85,17 +105,29 @@ final class AiTaskCallbackAuth
         return ['respond' => null, 'claim' => $token];
     }
 
-    /** The one callback without an event id: status failed and neither execution_id nor workflow_id (the stuck-task recovery path has no run of its own). */
+    /** true = the task is a Command Center task and $eid is not an event id of its current run. Tasks that are not Command Center tasks are not bound. */
+    public static function isStaleRun(array $in, string $eid): bool
+    {
+        $ext = is_scalar($in['external_id'] ?? null) ? trim((string)$in['external_id']) : '';
+        $cmd = $ext !== '' ? AiTaskCommandService::byUuid($ext) : null;
+        return $cmd !== null && !in_array($eid, AiTaskCommandService::currentEventIds($cmd), true);
+    }
+
+    /** The recovery callback (Report Stuck Failed): status failed and neither execution_id nor workflow_id. It has no event id of its own and names the run it recovers (contract v2). */
     public static function isRecoveryCallback(array $in): bool
     {
         $empty = static fn(string $k): bool => !array_key_exists($k, $in) || $in[$k] === '';
         return ($in['status'] ?? null) === 'failed' && $empty('execution_id') && $empty('workflow_id');
     }
 
-    /** Call after processing: a 5xx means the work did not happen, so the claim is released and the same request may be retried. */
+    /**
+     * Call after processing. Only a 2xx answer keeps the claim (that callback was processed, its exact repeat is a duplicate).
+     * Every other answer (409 approval_pending / already_completed / cancelled, 422, 5xx …) changed nothing, so the claim is released:
+     * the same signed request is answered again with the same meaningful refusal instead of "200 duplicate".
+     */
     public static function finish(?string $claim, int $httpCode): void
     {
-        if ($claim !== null && $httpCode >= 500) self::release($claim);
+        if ($claim !== null && ($httpCode < 200 || $httpCode >= 300)) self::release($claim);
     }
 
     /** Atomic first-wins. true = claimed, false = duplicate (already seen in the last 10 minutes), null = store unavailable (fail closed). */

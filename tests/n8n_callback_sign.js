@@ -18,10 +18,16 @@ const build = {
 function sign(ev, key, ts) {
   const { body, text } = build[ev.kind](ev);
   const event_id = ev.kind === 'stuck' ? '' : String(ev.event_id || '');
-  const sign_input = ['v1-callback', ts, event_id, body.agent, body.external_id, body.status, body.execution_id || '', body.workflow_id || '', text ?? ''].join('\n');
+  // Contract v2 (recovery only): a stuck item that names the run it recovers (run_event_id) is signed as v2 = the 9 fields + the run id, tag v2-callback, prefix v2=.
+  // A stuck item WITHOUT run_event_id is the old v1 recovery callback (the tests use it to prove that it is refused now).
+  const v2 = ev.kind === 'stuck' && typeof ev.run_event_id === 'string';
+  const fields = [v2 ? 'v2-callback' : 'v1-callback', ts, event_id, body.agent, body.external_id, body.status, body.execution_id || '', body.workflow_id || '', text ?? ''];
+  if (v2) fields.push(ev.run_event_id);
+  const sign_input = fields.join('\n');
   const hmac = crypto.createHmac('sha256', key).update(sign_input, 'utf8').digest('hex');      // Crypto node: SHA256, HEX
-  const headers = { 'X-Awan-Timestamp': ts, 'X-Awan-Callback-Signature': 'v1=' + hmac };
+  const headers = { 'X-Awan-Timestamp': ts, 'X-Awan-Callback-Signature': (v2 ? 'v2=' : 'v1=') + hmac };
   if (event_id !== '') headers['X-Awan-Event-Id'] = event_id;
+  if (v2) { headers['X-Awan-Callback-Version'] = '2'; headers['X-Awan-Run-Event-Id'] = ev.run_event_id; }
   return { kind: ev.kind, headers, body, sign_input };
 }
 

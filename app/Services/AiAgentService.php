@@ -205,12 +205,13 @@ final class AiAgentService
     // ------------------------------------------------------------------ tasks
     /**
      * Create or update a task, keyed by (agent, external_id). Status only moves forward from a finished state when explicitly re-opened.
-     * A completed task is terminal here: an update that would give it another status changes nothing and sets $blocked (only the administrator's Retry re-opens a task).
+     * A completed task is terminal and an approval request can only be settled by a person (see refusal()): an update that would break either rule changes nothing
+     * and sets $blocked to the reason ('' = done). $t['retry_only'] = a failed approval request may only continue through the administrator's Retry.
      * @return int task id
      */
-    public static function upsertTask(int $agentId, array $t, ?bool &$blocked = null): int
+    public static function upsertTask(int $agentId, array $t, ?string &$blocked = null): int
     {
-        $blocked = false;
+        $blocked = '';
         $pdo = db();
         $ext = isset($t['external_id']) && $t['external_id'] !== '' ? mb_substr((string)$t['external_id'], 0, 100) : null;
         $status = in_array($t['status'] ?? '', self::STATUSES, true) ? $t['status'] : 'queued';
@@ -235,6 +236,8 @@ final class AiAgentService
         }
 
         $sets = ['updated_at=NOW()']; $args = []; $events = [];   // references and events are written only after the update went through
+        // Leaving "needs approval" without a decision keeps the approval owed. Uses the status in the database, so it must stand before status=? (MySQL assigns left to right).
+        if (isset($t['status']) && $status !== 'needs_approval') $sets[] = "decision=IF(status='needs_approval','" . self::APPROVAL_OWED . "',decision)";
         foreach (['title' => 200, 'kind' => 40] as $k => $max) if (isset($t[$k]) && trim((string)$t[$k]) !== '') { $sets[] = "$k=?"; $args[] = mb_substr(redact_secrets(trim((string)$t[$k])), 0, $max); }
         if (isset($t['input'])) { $sets[] = 'input_summary=?'; $args[] = mb_substr(redact_secrets((string)$t['input']), 0, 1000); }
         if (isset($t['output'])) {
@@ -256,17 +259,59 @@ final class AiAgentService
             $events[] = [$t['note'] ?? $m, $k, $status];
         }
         $args[] = $cur['id'];
-        $guard = isset($t['status']) && $status !== 'completed';   // decided by the database at write time, so a completion that lands after the SELECT above still wins
-        $u = $pdo->prepare('UPDATE ai_agent_tasks SET ' . implode(',', $sets) . ' WHERE id=?' . ($guard ? " AND status <> 'completed'" : ''));
+        $retryOnly = !empty($t['retry_only']);
+        $guard = isset($t['status']) ? self::refusalSql($status, $retryOnly) : '';   // decided by the database at write time, so whatever lands after the SELECT above still counts
+        $u = $pdo->prepare('UPDATE ai_agent_tasks SET ' . implode(',', $sets) . ' WHERE id=?' . $guard);
         $u->execute($args);
-        if ($guard && $u->rowCount() === 0) {   // 0 rows: refused by the guard, or nothing differed within the same second
-            $st = $pdo->prepare('SELECT status FROM ai_agent_tasks WHERE id=? FOR UPDATE'); $st->execute([$cur['id']]);
-            if ($st->fetchColumn() === 'completed') { $blocked = true; return (int)$cur['id']; }
+        if ($guard !== '' && $u->rowCount() === 0) {   // 0 rows: refused by the guard, or nothing differed within the same second
+            $st = $pdo->prepare('SELECT status, decision FROM ai_agent_tasks WHERE id=? FOR UPDATE'); $st->execute([$cur['id']]);
+            $now = $st->fetch();
+            if ($now && ($blocked = self::refusal($status, $now, $retryOnly)) !== '') return (int)$cur['id'];
         }
         if (!empty($t['refs'])) self::addRefs((int)$cur['id'], $t['refs']);
         foreach ($events as [$msg, $kind, $st]) self::event($agentId, (int)$cur['id'], $msg, $kind, null, $st);
         self::touch($agentId);
         return (int)$cur['id'];
+    }
+
+    /** ai_agent_tasks.decision while an approval request ended without a person deciding it. Internal: shown to people and n8n as "no decision". */
+    private const APPROVAL_OWED = 'pending';
+
+    public static function shownDecision(?string $decision): ?string { return $decision === self::APPROVAL_OWED ? null : $decision; }
+
+    /**
+     * May a task in state $row (status, decision) be given $status by anything other than an administrator? '' = yes, otherwise why not:
+     *   already_completed  a completed task keeps its status
+     *   waiting            it waits for a person: only a new request, a failure or a cancellation may be reported
+     *   retry_required     it failed while waiting for a person: only the administrator's Retry continues it (Command Center tasks)
+     *   approval_required  completing it needs an approval that was not given: never decided, changes requested, or rejected. Unknown values count as not given.
+     * refusalSql() is the same rule for the WHERE of the UPDATE; keep the two together.
+     */
+    private static function refusal(string $status, array $row, bool $retryOnly): string
+    {
+        $was = (string)$row['status']; $decision = (string)($row['decision'] ?? '');
+        if ($was === 'completed') return $status === 'completed' ? '' : 'already_completed';
+        if ($was === 'needs_approval' && in_array($status, ['queued', 'running', 'completed'], true)) return 'waiting';
+        if ($retryOnly && $was === 'failed' && $decision === self::APPROVAL_OWED && $status !== 'failed') return 'retry_required';
+        return $status === 'completed' && !in_array($decision, ['', 'approved'], true) ? 'approval_required' : '';
+    }
+
+    private static function refusalSql(string $status, bool $retryOnly): string
+    {
+        $sql = $status === 'completed' ? " AND (status='completed' OR (status<>'needs_approval' AND COALESCE(decision,'') IN ('','approved')))" : " AND status<>'completed'";
+        if (in_array($status, ['queued', 'running'], true)) $sql .= " AND status<>'needs_approval'";
+        if ($retryOnly && $status !== 'failed') $sql .= " AND NOT (status='failed' AND COALESCE(decision,'')='" . self::APPROVAL_OWED . "')";
+        return $sql;
+    }
+
+    /** @return array{0:int,1:array} The answer to a callback that refusal() turned down. n8n's workflows already know the reasons already_completed / approval_pending. */
+    private static function refusalAnswer(string $why): array
+    {
+        $text = ['already_completed' => 'Task already completed.',
+            'waiting' => 'This task is waiting for a human decision. n8n cannot continue it until an administrator approves it.',
+            'retry_required' => 'This task failed while it was waiting for approval. An administrator must press Retry before it can continue.',
+            'approval_required' => 'This result has not been approved. Report needs_approval and wait for an administrator to approve it.'][$why];
+        return [409, ['ok' => false, 'error' => $text, 'reason' => $why === 'already_completed' ? $why : 'approval_pending']];
     }
 
     /**
@@ -451,6 +496,8 @@ final class AiAgentService
         if (!$agent) return [404, ['ok' => false, 'error' => 'Unknown agent. Use the agent ID shown on its AI Employees page.', 'agents' => array_column(self::agents(), 'slug')]];
         $action = is_string($in['action'] ?? null) ? $in['action'] : 'task';
         $aid = (int)$agent['id'];
+        $isNora = strtolower((string)$agent['slug']) === AiTaskCallbackAuth::AGENT_SLUG;   // Nora AI acts on her own tasks only: no hand-offs, no foreign parents, no chats, no unrouted commands
+        $crossAgent = [403, ['ok' => false, 'error' => 'This AI employee can only act on its own tasks and feed.', 'reason' => 'cross_agent']];
         if ($agent['status'] === 'planned') return [409, ['ok' => false, 'error' => 'This AI employee is still a planned role. Activate it on the AI Employees dashboard first.', 'reason' => 'planned']];
 
         if ($action === 'heartbeat') { self::touch($aid); return [200, ['ok' => true, 'agent' => $slug, 'status' => $agent['status']]]; }
@@ -463,7 +510,7 @@ final class AiAgentService
             if ($ext === '') return [422, ['ok' => false, 'error' => 'external_id is required for action "get"']];
             $st = db()->prepare('SELECT id,status,progress,decision,decision_note,decided_at FROM ai_agent_tasks WHERE agent_id=? AND external_id=?'); $st->execute([$aid, $ext]);
             $t = $st->fetch();
-            return $t ? [200, ['ok' => true, 'task' => ['id' => (int)$t['id'], 'status' => $t['status'], 'progress' => $t['progress'] === null ? null : (int)$t['progress'], 'decision' => $t['decision'], 'decision_note' => $t['decision_note'], 'decided_at' => $t['decided_at']]]]
+            return $t ? [200, ['ok' => true, 'task' => ['id' => (int)$t['id'], 'status' => $t['status'], 'progress' => $t['progress'] === null ? null : (int)$t['progress'], 'decision' => self::shownDecision($t['decision']), 'decision_note' => $t['decision_note'], 'decided_at' => $t['decided_at']]]]
                       : [404, ['ok' => false, 'error' => 'Task not found']];
         }
 
@@ -473,6 +520,7 @@ final class AiAgentService
             $taskId = null;
             if ($ext !== '') { $st = db()->prepare('SELECT id FROM ai_agent_tasks WHERE agent_id=? AND external_id=?'); $st->execute([$aid, $ext]); $taskId = ($v = $st->fetchColumn()) ? (int)$v : null; }
             $to = !empty($in['to_agent']) && is_string($in['to_agent']) ? self::findBySlug($in['to_agent']) : null;
+            if ($isNora && !empty($in['to_agent']) && (!$to || (int)$to['id'] !== $aid)) return $crossAgent;   // no hand-off line in anybody else's feed
             $kind = $to ? 'handoff' : (in_array($in['event'] ?? null, ['response', 'escalated', 'error', 'log'], true) ? $in['event'] : 'log');
             $tStatus = null;
             if ($taskId) { $s3 = db()->prepare('SELECT status FROM ai_agent_tasks WHERE id=?'); $s3->execute([$taskId]); $tStatus = $s3->fetchColumn() ?: null; }
@@ -487,16 +535,24 @@ final class AiAgentService
         $status = (string)($in['status'] ?? 'running');
         if (!in_array($status, self::STATUSES, true)) return [422, ['ok' => false, 'error' => 'status must be one of: ' . implode(', ', self::STATUSES)]];
         $title = trim((string)($in['title'] ?? ''));
-        $st = db()->prepare('SELECT id,output,status FROM ai_agent_tasks WHERE agent_id=? AND external_id=?'); $st->execute([$aid, $ext]);
+        if ($isNora && !empty($in['parent'])) {   // a parent task must be Nora's own: nothing is ever written against another employee's task or feed
+            $pa0 = is_array($in['parent']) ? self::findBySlug((string)($in['parent']['agent'] ?? '')) : null;
+            if (!$pa0 || (int)$pa0['id'] !== $aid) return $crossAgent;
+        }
+        if ($isNora && isset($in['conversation_id']) && $in['conversation_id'] !== null && $in['conversation_id'] !== '') // her tasks come from the Command Center and belong to no chat
+            return [422, ['ok' => false, 'error' => 'conversation_id is not allowed for this AI employee.', 'reason' => 'conversation_not_allowed']];
+        $st = db()->prepare('SELECT id,output,status,decision FROM ai_agent_tasks WHERE agent_id=? AND external_id=?'); $st->execute([$aid, $ext]);
         $prior = $st->fetch();
         $exists = (bool)$prior;
-        $alreadyCompleted = [409, ['ok' => false, 'error' => 'Task already completed.', 'reason' => 'already_completed']];
-        if ($prior && $prior['status'] === 'completed' && $status !== 'completed') return $alreadyCompleted;
+        if ($prior && $prior['status'] === 'completed' && $status !== 'completed') return self::refusalAnswer('already_completed');
         $cmd = $ext !== '' ? AiTaskCommandService::byUuid($ext) : null; // a task submitted from the Command Center: stricter rules, see below
+        // Approval rules for every agent, Command Center task or not. (A cancelled / rejected Command Center task keeps its own answer below.)
+        if ($prior && ($cmd['status'] ?? '') !== 'cancelled' && ($why = self::refusal($status, $prior, $cmd !== null)) !== '') return self::refusalAnswer($why);
         if ($cmd) {
             if ($cmd['status'] === 'cancelled') return [409, ['ok' => false, 'error' => 'This task was cancelled by an administrator. Stop the run.', 'reason' => 'cancelled']];
             if ($cmd['status'] === 'draft') return [409, ['ok' => false, 'error' => 'This task has not been submitted yet.', 'reason' => 'draft']];
             if ($cmd['dispatch_status'] === 'unrouted') return [409, ['ok' => false, 'error' => 'This task is still pending assignment and has not been sent to n8n.', 'reason' => 'pending_assignment']];
+            if ($isNora && !$cmd['agent_id']) return [403, ['ok' => false, 'error' => 'This task was not assigned to this AI employee.', 'reason' => 'not_assigned_to_agent']];   // Nora never adopts a shared, unrouted command
             if ($cmd['agent_id'] && (int)$cmd['agent_id'] !== $aid) return [409, ['ok' => false, 'error' => 'This task was routed to a different AI employee.', 'reason' => 'wrong_agent']];
             if (!$cmd['agent_id']) { try { AiTaskCommandService::assertAgentAllowed($agent); } catch (\InvalidArgumentException $e) { return [409, ['ok' => false, 'error' => $e->getMessage(), 'reason' => 'agent_not_allowed']]; }
                 if ($cmd['department'] && (string)$agent['department'] !== (string)$cmd['department']) return [409, ['ok' => false, 'error' => 'This task was routed to the ' . $cmd['department'] . ' department; choose an employee from it.', 'reason' => 'wrong_department']]; }
@@ -527,13 +583,13 @@ final class AiAgentService
             $refs[] = [$sys, (string)$in[$k]];
         }
         $id = self::upsertTask($aid, array_filter([
-            'external_id' => $ext, 'refs' => $refs, 'title' => $title !== '' ? $title : null, 'kind' => is_string($in['kind'] ?? null) ? preg_replace('/[^a-z0-9_ -]/i', '', $in['kind']) : null,
+            'retry_only' => $cmd !== null ? true : null, 'external_id' => $ext, 'refs' => $refs, 'title' => $title !== '' ? $title : null, 'kind' => is_string($in['kind'] ?? null) ? preg_replace('/[^a-z0-9_ -]/i', '', $in['kind']) : null,
             'status' => $status, 'progress' => isset($in['progress']) ? (int)$in['progress'] : null, 'conversation_id' => $conv,
             'input' => is_scalar($in['input'] ?? null) ? (string)$in['input'] : null, 'output' => is_scalar($out) ? (string)$out : null,
             'error' => is_scalar($in['error'] ?? null) ? (string)$in['error'] : null, 'parent_task_id' => $parent['id'] ?? null,
             'duration_ms' => isset($in['duration_ms']) ? (int)$in['duration_ms'] : null,
         ], fn($v) => $v !== null), $blocked);
-        if ($blocked) return $alreadyCompleted;   // completed by a concurrent callback after the check above
+        if ($blocked !== '') return self::refusalAnswer($blocked);   // completed, or sent for approval, by a concurrent callback after the check above
         if ($cmd) { AiTaskCommandService::noteReported($cmd); if (!$cmd['agent_id']) AiTaskCommandService::adopt($cmd, $agent); }
         if ($parent && !$exists) self::event((int)$parent['agent']['id'], $parent['id'], $parent['agent']['name'] . ' handed “' . mb_substr($title, 0, 120) . '” to ' . $agent['name'], 'handoff', $aid);
         return [200, ['ok' => true, 'task_id' => $id, 'created' => !$exists]];
@@ -727,6 +783,7 @@ final class AiAgentService
         if (!self::healthReady()) return [503, ['ok' => false, 'error' => 'Health reports need migration 034_agent_health_reports. Run the migration first.']];
         $aid = (int)$agent['id'];
         $exec = is_scalar($in['execution_id'] ?? null) ? trim((string)$in['execution_id']) : '';
+        if ($exec !== redact_secrets($exec)) $exec = '';   // it held a credential: drop it (a common "[redacted]" would make every later report look like a duplicate)
         if ($exec !== '' && !preg_match('/^[A-Za-z0-9._:\-]{1,100}$/', $exec)) return [422, ['ok' => false, 'error' => 'execution_id: 1–100 letters, digits, . _ : -']];
         $sent = is_array($in['checks'] ?? null) ? $in['checks'] : [];
         $required = ['workflow_active', 'whatsapp_mapped', 'takeover_respected', 'duplicate_guard'];
@@ -744,7 +801,7 @@ final class AiAgentService
         if (!$checks['ai_number_ready']) $failed[] = 'ai_number_ready';
         $ok = !$failed;
         $prev = self::latestHealth($aid);
-        $version = isset($in['version']) && is_scalar($in['version']) ? mb_substr(preg_replace('/[^\w.\- +:]/u', '', (string)$in['version']) ?? '', 0, 40) : null;
+        $version = isset($in['version']) && is_scalar($in['version']) ? mb_substr(preg_replace('/[^\w.\- +:]/u', '', redact_secrets((string)$in['version'])) ?? '', 0, 40) : null;
         $detail = isset($in['detail']) && is_scalar($in['detail']) ? mb_substr(redact_secrets(trim(preg_replace('/\s+/', ' ', (string)$in['detail']) ?? '')), 0, 200) : null;
         $ins = db()->prepare('INSERT IGNORE INTO ai_agent_health (agent_id,ok,checks,failed,version,execution_id,detail,reported_at) VALUES (?,?,?,?,?,?,?,NOW())');
         $ins->execute([$aid, $ok ? 1 : 0, json_encode($checks), mb_substr(implode(', ', $failed), 0, 255), $version ?: null, $exec !== '' ? $exec : null, $detail ?: null]);

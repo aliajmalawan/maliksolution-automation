@@ -241,7 +241,7 @@ class AiAgentController
             'contact' => $t['conversation_id'] ? ['name' => $t['contact_name'] ?: '+' . $t['wa_id'], 'url' => url('/inbox?c=' . (int)$t['conversation_id'])] : null,
             'details_hidden' => !$detail,
             'input' => $detail ? $t['input_summary'] : null, 'output' => $detail ? $t['output'] : null, 'error' => $detail ? $t['error'] : null,
-            'decision' => $t['decision'], 'decision_note' => $detail ? $t['decision_note'] : null, 'decided_by' => $t['decided_by_name'], 'decided_at' => $t['decided_at'] ? fmt_datetime($t['decided_at']) : null,
+            'decision' => AiAgentService::shownDecision($t['decision']), 'decision_note' => $detail ? $t['decision_note'] : null, 'decided_by' => $t['decided_by_name'], 'decided_at' => $t['decided_at'] ? fmt_datetime($t['decided_at']) : null,
             'created' => fmt_datetime($t['created_at']), 'started' => $t['started_at'] ? fmt_datetime($t['started_at']) : null, 'finished' => $t['finished_at'] ? fmt_datetime($t['finished_at']) : null,
             'duration_ms' => $t['duration_ms'] !== null ? (int)$t['duration_ms'] : null,
             'parent' => $t['parent_title'] ? ['title' => $t['parent_title'], 'agent' => $t['parent_agent']] : null,

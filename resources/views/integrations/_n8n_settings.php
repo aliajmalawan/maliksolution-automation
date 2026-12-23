@@ -34,6 +34,15 @@ $badge = ['saved' => ['ok', 'Saved here'], 'env' => ['warn', 'From .env'], 'none
           </form>
         </li>
         <?php endforeach; ?>
+        <?php $noraSet = \App\Services\AiTaskCommandService::noraWebhookConfigured(); ?>
+        <li class="list-group-item py-3 bg-light">
+          <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+            <code class="fw-semibold">N8N_NORA_TASKS_WEBHOOK_URL</code>
+            <span class="int-pill pill-<?= $noraSet ? 'warn' : 'off border text-muted' ?>"><span class="dot"></span><?= $noraSet ? 'From .env' : 'Not set' ?></span>
+            <span class="small text-muted"><i class="fa-solid fa-lock"></i> read-only here</span>
+          </div>
+          <div class="small text-muted">Nora AI's own task webhook. It is configured in the server <code>.env</code> file only and cannot be entered or changed on this page; none of the fields above may use it.</div>
+        </li>
       </ul>
     </div>
   </div></div>

@@ -90,7 +90,7 @@ final class AiTaskSignature
      * Callback signing text (9 fields, "\n"-joined; same key, own direction tag so an Inbox→n8n signature can never be replayed as a callback):
      *   v1-callback \n timestamp \n event_id \n agent \n external_id \n status \n execution_id \n workflow_id \n text
      * text = output (completed / needs_approval) | error (failed) | '' (running). Missing values are ''. Headers: X-Awan-Timestamp,
-     * X-Awan-Event-Id (the inbound task's event id; '' for the recovery callback), X-Awan-Callback-Signature = v1=<64 hex>.
+     * X-Awan-Event-Id (the inbound task's event id; the recovery callback sends none and is contract v2, see CALLBACK_VERSION_2 below), X-Awan-Callback-Signature = v1=<64 hex>.
      */
     public const CALLBACK_VERSION = 'v1-callback';
     /** Allowed body keys per status (anything else is unsigned and refused). */
@@ -101,12 +101,21 @@ final class AiTaskSignature
         'failed'         => ['agent', 'external_id', 'status', 'error', 'execution_id', 'workflow_id'],
     ];
 
-    /** Values that are signed, taken from the callback body. Non-string values become '' here (the shape check refuses them separately). */
-    public static function callbackFields(array $in, string $eventId): array
+    /**
+     * Contract v2 (recovery callback only; Report Stuck Failed). Same 9 fields plus a 10th, the run identity, under its own direction tag so a v1
+     * signature can never be read as v2 and the other way round:
+     *   v2-callback \n timestamp \n '' \n agent \n external_id \n status \n '' \n '' \n error \n run_event_id
+     * run_event_id = the event id of the run being recovered (the id the Inbox sent with that run's ai.task.created / ai.task.decision event; n8n keeps
+     * it in its task registry). Headers: X-Awan-Callback-Version: 2, X-Awan-Run-Event-Id, X-Awan-Callback-Signature = v2=<64 hex>. The event-id header stays empty.
+     */
+    public const CALLBACK_VERSION_2 = 'v2-callback';
+
+    /** Values that are signed, taken from the callback body. Non-string values become '' here (the shape check refuses them separately). $runEventId !== null = contract v2. */
+    public static function callbackFields(array $in, string $eventId, ?string $runEventId = null): array
     {
         $s = static fn(string $k): string => is_string($in[$k] ?? null) ? $in[$k] : '';
         $status = $s('status');
-        return [
+        return ($runEventId !== null ? ['run_event_id' => $runEventId] : []) + [
             'event_id' => $eventId, 'agent' => $s('agent'), 'external_id' => $s('external_id'), 'status' => $status,
             'execution_id' => $s('execution_id'), 'workflow_id' => $s('workflow_id'),
             'text' => $status === 'failed' ? $s('error') : (in_array($status, ['completed', 'needs_approval'], true) ? $s('output') : ''),
@@ -115,13 +124,16 @@ final class AiTaskSignature
 
     public static function callbackSigningString(string $timestamp, array $f): string
     {
-        return implode("\n", [self::CALLBACK_VERSION, $timestamp, (string)$f['event_id'], (string)$f['agent'], (string)$f['external_id'], (string)$f['status'],
-            (string)($f['execution_id'] ?? ''), (string)($f['workflow_id'] ?? ''), (string)($f['text'] ?? '')]);
+        $v2 = isset($f['run_event_id']);
+        $parts = [$v2 ? self::CALLBACK_VERSION_2 : self::CALLBACK_VERSION, $timestamp, (string)$f['event_id'], (string)$f['agent'], (string)$f['external_id'], (string)$f['status'],
+            (string)($f['execution_id'] ?? ''), (string)($f['workflow_id'] ?? ''), (string)($f['text'] ?? '')];
+        if ($v2) $parts[] = (string)$f['run_event_id'];
+        return implode("\n", $parts);
     }
 
     public static function signCallback(string $key, string $timestamp, array $f): string
     {
-        return self::VERSION . '=' . hash_hmac('sha256', self::callbackSigningString($timestamp, $f), $key);
+        return (isset($f['run_event_id']) ? 'v2' : self::VERSION) . '=' . hash_hmac('sha256', self::callbackSigningString($timestamp, $f), $key);
     }
 
     /** @return string '' when valid, otherwise the reason (expired_timestamp / missing_timestamp / malformed_signature / invalid_signature / not_configured) */
@@ -130,7 +142,7 @@ final class AiTaskSignature
         if ($key === '') return 'not_configured';
         if (!preg_match('/^[0-9]{10}$/', $timestamp)) return 'missing_timestamp';
         if (abs(($now ?? time()) - (int)$timestamp) > self::MAX_SKEW) return 'expired_timestamp';
-        if (!preg_match('/^v1=[0-9a-f]{64}$/', $signature)) return 'malformed_signature';
+        if (!preg_match(isset($f['run_event_id']) ? '/^v2=[0-9a-f]{64}$/' : '/^v1=[0-9a-f]{64}$/', $signature)) return 'malformed_signature';
         return hash_equals(self::signCallback($key, $timestamp, $f), $signature) ? '' : 'invalid_signature';
     }
 
