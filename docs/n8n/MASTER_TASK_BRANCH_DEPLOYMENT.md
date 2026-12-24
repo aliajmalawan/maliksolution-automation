@@ -140,7 +140,7 @@ Delete the staging workflow and `nora_task_events_stage` when the tests are fini
 ## Activation order
 - [ ] All gates G1–G9 signed off.
 - [ ] Enable `Task Webhook` and save/activate the Master.
-- [ ] Set `N8N_AI_TASKS_WEBHOOK_URL=https://computech.app.n8n.cloud/webhook/awan-ai-tasks-nora` (Inbox → Integrations → n8n, or `.env`). Not before the previous items.
+- [ ] Set `N8N_NORA_TASKS_WEBHOOK_URL=https://computech.app.n8n.cloud/webhook/awan-ai-tasks-nora` in the Inbox `.env` (owner only; the Integrations page refuses Nora's webhook). Never put this URL in `N8N_AI_TASKS_WEBHOOK_URL`: that is the shared webhook of the other employees, and the Inbox refuses the same URL in both. Not before the previous items.
 - [ ] One test task created by an administrator, Nora AI **explicitly selected**, harmless synthetic instruction: expect Queued → Running → Completed with result and execution id on the task page, and exactly one row for its event id in `nora_task_events`.
 - [ ] Watch the first executions and the alerts they cause; keep the cancel button in mind (stuck Running has no timeout).
 

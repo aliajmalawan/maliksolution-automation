@@ -4,11 +4,12 @@ declare(strict_types=1);
 namespace App\Services;
 
 /**
- * Dedicated credential of the AI employee "nora-ai-csr" on POST /api/n8n/agent-task (N8N_NORA_TASK_SECRET).
+ * Dedicated credential of the AI employee Nora (canonical slug nora-ai-master after migration 040, legacy alias nora-ai-csr; both resolve to the
+ * same row and are recognised by AiTaskCallbackAuth::isNora()) on POST /api/n8n/agent-task (N8N_NORA_TASK_SECRET).
  *
  * The caller is identified by WHICH SECRET it sent in X-Awan-Signature, never by the agent name in the body:
- *   Nora secret    → may act for nora-ai-csr only, on /api/n8n/agent-task only (every other endpoint checks N8nService::verify and answers 401)
- *   shared secret  → every other agent and endpoint exactly as before, but never nora-ai-csr
+ *   Nora secret    → may act for Nora only (either slug), on /api/n8n/agent-task only (every other endpoint checks N8nService::verify and answers 401)
+ *   shared secret  → every other agent and endpoint exactly as before, but never Nora (neither slug)
  *
  * Fail closed: while the Nora secret is missing or unsafe nobody can act for Nora; there is no fallback to the shared secret.
  * This is independent of the callback HMAC (AiTaskCallbackAuth), which still runs afterwards. The secret is never logged, returned or sent anywhere:

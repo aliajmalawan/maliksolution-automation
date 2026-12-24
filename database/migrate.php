@@ -28,7 +28,9 @@ foreach ($files as $file) {
     $name = basename($file);
     if (in_array($name, $done, true)) { echo "skip    $name\n"; continue; }
     if (str_ends_with($file, '.php')) { // data-moving migrations: a PHP file returning function(PDO $pdo)
-        (require $file)($pdo);
+        $result = (require $file)($pdo);
+        // A migration may decline to run now (e.g. 040 while Nora is not paused and idle): it wrote nothing, so it is not recorded and runs again next time.
+        if (is_string($result) && str_starts_with($result, 'deferred')) { echo "defer   $name — " . substr($result, 10) . PHP_EOL; continue; }
         $pdo->prepare('INSERT INTO migrations (name) VALUES (?)')->execute([$name]);
         echo "applied $name" . PHP_EOL;
         continue;

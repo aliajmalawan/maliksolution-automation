@@ -55,7 +55,11 @@ t($A->query("SELECT GROUP_CONCAT(slug ORDER BY sort) FROM ai_departments")->fetc
 $fk = $A->query("SELECT REFERENCED_TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='ai_task_approvals' AND REFERENCED_TABLE_NAME IS NOT NULL")->fetchAll(PDO::FETCH_COLUMN);
 t($fk === ['ai_task_requests'], '028 depends only on 027 (its single foreign key points at ai_task_requests)');
 $again = $migrate($names['a']);
-t(!str_contains($again, 'applied ') && substr_count($again, 'skip ') === count(glob($root . '/database/migrations/*.{sql,php}', GLOB_BRACE)), 'running the migrations again is a no-op (idempotent)');
+// 040 (Nora AI Master identity, DML only) needs a paused, idle Nora: on a fresh install Nora is active, so migrate.php defers it (writes nothing, records nothing)
+t(!str_contains($again, 'applied ') && substr_count($again, 'skip ') + substr_count($again, 'defer   040_nora_ai_master.php') === count(glob($root . '/database/migrations/*.{sql,php}', GLOB_BRACE)), 'running the migrations again is a no-op (idempotent; 040 stays deferred)');
+t(str_contains($out, 'defer   040_nora_ai_master.php') && !(int)$A->query("SELECT COUNT(*) FROM migrations WHERE name='040_nora_ai_master.php'")->fetchColumn()
+  && (int)$A->query("SELECT COUNT(*) FROM ai_agents WHERE slug='nora-ai-csr' AND department='Customer Support'")->fetchColumn() === 1 && !(int)$A->query("SELECT COUNT(*) FROM ai_agents WHERE slug='nora-ai-master'")->fetchColumn()
+  && !(int)$A->query("SELECT COUNT(*) FROM settings WHERE skey='nora_master_040_backup'")->fetchColumn(), '040 is deferred on a fresh install (Nora active): not recorded, Nora unchanged, no backup row (full 040/R040 coverage: tests/nora_master_transition.php)');
 $before = $A->query("SELECT COUNT(*) FROM ai_departments")->fetchColumn();
 (require "$root/database/migrations/029_ai_departments_support_admin.php")($A); (require "$root/database/migrations/027_ai_task_commands.php")($A); (require "$root/database/migrations/028_ai_task_approvals.php")($A);
 t((int)$A->query("SELECT COUNT(*) FROM ai_departments")->fetchColumn() === (int)$before, 'each migration can be executed a second time directly without changing or duplicating anything');

@@ -4,14 +4,14 @@ declare(strict_types=1);
 namespace App\Services;
 
 /**
- * Optional HMAC check for n8n → Inbox callbacks of the AI employee "nora-ai-csr" (POST /api/n8n/agent-task, action task).
+ * Optional HMAC check for n8n → Inbox callbacks of the AI employee Nora (canonical slug nora-ai-master, legacy alias nora-ai-csr; POST /api/n8n/agent-task, action task).
  * The shared-secret check (X-Awan-Signature) in N8nController stays and always runs first; this is an additional layer.
  *
  * N8N_AI_TASKS_CALLBACK_HMAC:  off (default, also when unset) → nothing changes
  *                              optional → a callback WITHOUT X-Awan-Callback-Signature is accepted as before; one WITH it must be valid
  *                              required → every Nora task callback must carry a valid signature
  *                              anything else → treated as required (a typo must never weaken a security setting)
- * Applies ONLY to agent nora-ai-csr with action "task" (the default action). Hira, other agents, heartbeat, health, log, get and every other
+ * Applies ONLY to Nora (either slug, see NORA_SLUGS) with action "task" (the default action). Hira, other agents, heartbeat, health, log, get and every other
  * endpoint are never touched.
  *
  * Contract: see AiTaskSignature (callback section). A verified signature is remembered for 10 minutes (table n8n_callback_replays, migration 039);
@@ -20,7 +20,16 @@ namespace App\Services;
  */
 final class AiTaskCallbackAuth
 {
-    public const AGENT_SLUG = 'nora-ai-csr';
+    /**
+     * Nora's identity (spec rev 6, C1 / D7). Canonical slug after migration 040: nora-ai-master. The legacy slug nora-ai-csr stays an alias until a
+     * cleanup PR: before 040 it is the row's slug, after 040 AiAgentService::findBySlug() resolves it to the renamed row. Both are reserved for Nora.
+     * The callback signature always covers the literal agent string of the body (E6): nothing is normalised or re-signed here.
+     */
+    public const NORA_SLUG = 'nora-ai-master';
+    public const NORA_LEGACY_SLUG = 'nora-ai-csr';
+    public const NORA_SLUGS = [self::NORA_SLUG, self::NORA_LEGACY_SLUG];
+    /** @deprecated alias of NORA_SLUG; compare with isNoraSlug() instead (a row may still carry the legacy slug before 040). */
+    public const AGENT_SLUG = self::NORA_SLUG;
     public const RETENTION_MINUTES = 10;
 
     public static function mode(): string
@@ -30,22 +39,28 @@ final class AiTaskCallbackAuth
         return in_array($m, ['off', 'optional', 'required'], true) ? $m : 'required';
     }
 
-    /** agent nora-ai-csr (slug compared the way the database resolves it) and action task (missing / non-string action = task, as in AiAgentService::handleApi). */
+    /** Nora (slug compared the way the database resolves it) and action task (missing / non-string action = task, as in AiAgentService::handleApi). */
     public static function applies(array $in): bool
     {
         if ((is_string($in['action'] ?? null) ? $in['action'] : 'task') !== 'task') return false;
         return self::isNora($in);
     }
 
-    /** Does this request act for nora-ai-csr? Any action; the slug is compared the way the database resolves it, so a spelling variant cannot dodge the check. */
+    /** Is this one of Nora's slugs (canonical or legacy alias)? Case-insensitive, like the slug column's collation. */
+    public static function isNoraSlug(?string $slug): bool
+    {
+        return $slug !== null && in_array(strtolower(trim($slug)), self::NORA_SLUGS, true);
+    }
+
+    /** Does this request act for Nora (either slug)? Any action; the slug is compared the way the database resolves it, so a spelling variant cannot dodge the check. */
     public static function isNora(array $in): bool
     {
         if (!is_string($in['agent'] ?? null)) return false;
         $slug = trim($in['agent']);
-        if (strtolower($slug) === self::AGENT_SLUG) return true;
+        if (self::isNoraSlug($slug)) return true;
         if ($slug === '' || !AiAgentService::ready()) return false;
         $a = AiAgentService::findBySlug($slug);
-        return $a !== null && strtolower((string)$a['slug']) === self::AGENT_SLUG;
+        return $a !== null && self::isNoraSlug((string)$a['slug']);
     }
 
     /**

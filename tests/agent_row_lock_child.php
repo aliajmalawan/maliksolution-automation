@@ -33,6 +33,7 @@ try {
         case 'decide': Cmd::decide((int)$a['id'], $a['decision'], $a['note'] ?? 'not needed', 0, 'ARL test'); $out['result'] = 'decided'; break;
         case 'decide_agent': $out['result'] = AiAgentService::decide((int)$a['id'], $a['decision'], $a['note'] ?? null, 0, 'ARL test'); break;   // non-command task (AI Employees page)
         case 'report': $out['result'] = AiAgentService::handleApi($a['body']); break;
+        case 'resume': $u = db()->prepare("UPDATE ai_agents SET status='active' WHERE id=?"); $u->execute([(int)$a['agent']]); $out['result'] = $u->rowCount(); break;   // the dashboard toggle (an exclusive lock on the row)
         case 'hold':   // T-C1: a writer that already holds the shared lock while it inserts Nora work
             $out['result'] = AgentRowLock::run((int)$a['agent'], function (?array $locked) use ($a) {
                 db()->prepare("INSERT INTO ai_task_requests (command_uuid,user_id,instruction,input_type,agent_id,status,dispatch_status,next_attempt_at,created_at,updated_at)

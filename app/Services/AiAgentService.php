@@ -136,7 +136,15 @@ final class AiAgentService
     public static function findBySlug(string $slug): ?array
     {
         $st = db()->prepare('SELECT * FROM ai_agents WHERE slug=?'); $st->execute([$slug]);
-        return $st->fetch() ?: null;
+        $row = $st->fetch() ?: null;
+        // Nora's legacy alias (spec rev 6, C1): after migration 040 renamed her row to nora-ai-master, the old slug nora-ai-csr still resolves to that
+        // same row (Nora only, one direction). Exactly one canonical row must exist; anything else resolves to nothing.
+        if ($row === null && strtolower(trim($slug)) === AiTaskCallbackAuth::NORA_LEGACY_SLUG) {
+            $st = db()->prepare('SELECT * FROM ai_agents WHERE slug=?'); $st->execute([AiTaskCallbackAuth::NORA_SLUG]);
+            $all = $st->fetchAll();
+            $row = count($all) === 1 ? $all[0] : null;
+        }
+        return $row;
     }
 
     private static function reselect(string $source): ?int
@@ -198,7 +206,7 @@ final class AiAgentService
     {
         $base = trim((string)preg_replace('/[^a-z0-9]+/', '-', strtolower($name)), '-') ?: 'agent';
         $base = mb_substr($base, 0, 50); $slug = $base; $i = 2;
-        while (self::findBySlug($slug)) $slug = $base . '-' . $i++;
+        while (self::findBySlug($slug) || AiTaskCallbackAuth::isNoraSlug($slug)) $slug = $base . '-' . $i++;   // Nora's slugs are reserved (C1)
         return $slug;
     }
 
@@ -504,11 +512,11 @@ final class AiAgentService
         if (!$agent) return [404, ['ok' => false, 'error' => 'Unknown agent. Use the agent ID shown on its AI Employees page.', 'agents' => array_column(self::agents(), 'slug')]];
         $action = is_string($in['action'] ?? null) ? $in['action'] : 'task';
         $aid = (int)$agent['id'];
-        $isNora = strtolower((string)$agent['slug']) === AiTaskCallbackAuth::AGENT_SLUG;   // Nora AI acts on her own tasks only: no hand-offs, no foreign parents, no chats, no unrouted commands
+        $isNora = AiTaskCallbackAuth::isNoraSlug((string)$agent['slug']);   // Nora AI acts on her own tasks only: no hand-offs, no foreign parents, no chats, no unrouted commands
         $crossAgent = [403, ['ok' => false, 'error' => 'This AI employee can only act on its own tasks and feed.', 'reason' => 'cross_agent']];
         if ($agent['status'] === 'planned') return [409, ['ok' => false, 'error' => 'This AI employee is still a planned role. Activate it on the AI Employees dashboard first.', 'reason' => 'planned']];
 
-        if ($action === 'heartbeat') { self::touch($aid); return [200, ['ok' => true, 'agent' => $slug, 'status' => $agent['status']]]; }
+        if ($action === 'heartbeat') { self::touch($aid); return [200, ['ok' => true, 'agent' => $agent['slug'], 'status' => $agent['status']]]; }   // the row's (canonical) slug, also when called with an alias
         if ($action === 'health') return self::recordHealth($agent, $in);
 
         $ext = is_scalar($in['external_id'] ?? null) ? trim((string)$in['external_id']) : '';

@@ -84,7 +84,7 @@ final class AiTaskCommandService
     /** Header Auth of the receiving n8n webhook. Nora's gets a token that is worthless against the Inbox; the shared secret is never sent to her webhook. */
     private static function webhookAuth(bool $nora): string { return $nora ? NoraTaskAuth::deliveryHeader() : 'X-Awan-Signature: ' . N8nService::secret(); }
 
-    private static function isNora(?array $agent): bool { return $agent !== null && strtolower((string)$agent['slug']) === AiTaskCallbackAuth::AGENT_SLUG; }
+    private static function isNora(?array $agent): bool { return $agent !== null && AiTaskCallbackAuth::isNoraSlug((string)$agent['slug']); }
 
     /**
      * SQL condition (r = ai_task_requests, a = its employee) for "may be sent now": the employee exists and is active (agent-row lock contract,
@@ -92,7 +92,7 @@ final class AiTaskCommandService
      * A task whose employee was deleted is never sent: nobody can tell any more whether it was Nora's, so it must not fall through to the shared webhook.
      * It is part of the claiming UPDATE itself, and dispatchOne() / notifyOne() re-check it on the agent row held with a shared lock (AgentRowLock).
      */
-    private const SENDABLE = "(r.id IS NOT NULL AND (r.agent_id IS NULL OR (a.id IS NOT NULL AND a.status = 'active' AND (a.slug <> '" . AiTaskCallbackAuth::AGENT_SLUG . "' OR BINARY a.slug = '" . AiTaskCallbackAuth::AGENT_SLUG . "'))))";
+    private const SENDABLE = "(r.id IS NOT NULL AND (r.agent_id IS NULL OR (a.id IS NOT NULL AND a.status = 'active' AND (a.slug NOT IN ('" . AiTaskCallbackAuth::NORA_SLUG . "','" . AiTaskCallbackAuth::NORA_LEGACY_SLUG . "') OR BINARY a.slug IN ('" . AiTaskCallbackAuth::NORA_SLUG . "','" . AiTaskCallbackAuth::NORA_LEGACY_SLUG . "')))))";
 
     /** Agent-row lock re-check for sending (D1-C): the locked row still exists, is active and is the employee the task was read with. */
     private static function sendableLocked(?array $locked, ?array $agent): bool
@@ -509,7 +509,7 @@ final class AiTaskCommandService
             };
             if (in_array($r['dispatch_status'], ['pending', 'retry', 'not_configured'], true) && $r['agent_slug'] !== null && $r['agent_status'] !== 'active')
                 $info = 'On hold — ' . $r['agent_name'] . ' is not active. The task stays queued and is sent once '
-                    . (strtolower((string)$r['agent_slug']) === AiTaskCallbackAuth::AGENT_SLUG ? 'Nora' : $r['agent_name']) . ' is active again.';
+                    . (AiTaskCallbackAuth::isNoraSlug((string)$r['agent_slug']) ? 'Nora' : $r['agent_name']) . ' is active again.';
             if ($r['agent_id'] && $r['agent_slug'] === null) $info = 'On hold — the AI employee this task was for no longer exists, so it is not sent to anyone. Cancel it and submit a new task.';
         }
         $me = function_exists('auth_user') ? (auth_user()['id'] ?? null) : null; $own = $me !== null && $r['user_id'] !== null && (int)$me === (int)$r['user_id'];
