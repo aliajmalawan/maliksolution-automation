@@ -353,6 +353,7 @@ final class AiAgentService
 
     private static function touch(int $agentId): void
     {
+        if (AgentRowLock::deferTouch($agentId)) return;   // inside an agent-row-locked transaction: written right after COMMIT (never upgrades the shared lock)
         db()->prepare('UPDATE ai_agents SET last_seen_at=NOW() WHERE id=?')->execute([$agentId]);
     }
 
@@ -372,15 +373,22 @@ final class AiAgentService
             return ['decision' => $orig === 'approve' ? 'approved' : ($orig === 'reject' ? 'rejected' : 'changes'), 'status' => $r['status'] === 'awaiting_approval' ? 'needs_approval' : $r['status'], 'callback' => null];
         }
         if ($orig === 'changes') throw new \RuntimeException('Request changes is available for Command Center tasks only.');
+        AgentPausedException::assertActive(self::find((int)$t['agent_id']));   // strict pause, early (unlocked) check; re-checked under the lock below
         $note = $note !== null ? mb_substr(trim($note), 0, 500) : null;
         $u = db()->prepare("UPDATE ai_agent_tasks SET decision=?, decision_note=?, decided_by=?, decided_at=NOW(), status=?, progress=IF(?='completed',100,progress),
-                                   finished_at=IF(?='running',NULL,NOW()), updated_at=NOW() WHERE id=? AND status='needs_approval'");
+                                   finished_at=IF(?='running',NULL,NOW()), updated_at=NOW() WHERE id=? AND status='needs_approval' AND agent_id=?");
         $t['callback_was_set'] = !empty($t['callback_enc']);
         $t['callback_url'] = self::callbacksEnabled() ? self::callbackUrl($t) : null; unset($t['callback_enc']); // decrypted only for this request; read-only mode = never called
         $next = $decision === 'approved' ? ($t['callback_url'] ? 'running' : 'completed') : 'cancelled'; // with a callback the workflow continues (e.g. publishes)
-        $u->execute([$decision, $note ?: null, $userId, $next, $next, $next, $taskId]);
-        if ($u->rowCount() !== 1) throw new \RuntimeException('This task was decided a moment ago by someone else.');
-        self::event((int)$t['agent_id'], $taskId, ucfirst($decision) . " by $userName: " . mb_substr($t['title'], 0, 150) . ($note ? " — “{$note}”" : ''), 'approval', null, $next);
+        // ARL (spec rev 6 D1-C): the employee's row is share-locked before the write; the decision is bound to that employee. Strict pause (Option B):
+        // a paused (or planned) employee's task is refused on the locked row before any write, and no callback is sent; a deleted employee's cannot be decided.
+        AgentRowLock::run((int)$t['agent_id'], function (?array $locked) use ($u, $t, $decision, $note, $userId, $userName, $next, $taskId) {
+            if (!$locked) throw new \RuntimeException('Task not found.');
+            AgentPausedException::assertActive($locked);
+            $u->execute([$decision, $note ?: null, $userId, $next, $next, $next, $taskId, (int)$t['agent_id']]);
+            if ($u->rowCount() !== 1) throw new \RuntimeException('This task was decided a moment ago by someone else.');
+            self::event((int)$t['agent_id'], $taskId, ucfirst($decision) . " by $userName: " . mb_substr($t['title'], 0, 150) . ($note ? " — “{$note}”" : ''), 'approval', null, $next);
+        });
         $sent = null;
         if ($t['callback_url']) $sent = self::callback($t, $decision, $note, $userName);
         return ['decision' => $decision, 'status' => $next, 'callback' => $sent ?? (!empty($t['callback_was_set']) ? 'off (read-only mode: n8n reads the decision with action "get")' : null)];
@@ -582,15 +590,27 @@ final class AiAgentService
             if (!preg_match('/^[A-Za-z0-9._:\-]{1,150}$/', (string)$in[$k])) return [422, ['ok' => false, 'error' => "$k: 1–150 letters, digits, . _ : -"]];
             $refs[] = [$sys, (string)$in[$k]];
         }
-        $id = self::upsertTask($aid, array_filter([
-            'retry_only' => $cmd !== null ? true : null, 'external_id' => $ext, 'refs' => $refs, 'title' => $title !== '' ? $title : null, 'kind' => is_string($in['kind'] ?? null) ? preg_replace('/[^a-z0-9_ -]/i', '', $in['kind']) : null,
-            'status' => $status, 'progress' => isset($in['progress']) ? (int)$in['progress'] : null, 'conversation_id' => $conv,
-            'input' => is_scalar($in['input'] ?? null) ? (string)$in['input'] : null, 'output' => is_scalar($out) ? (string)$out : null,
-            'error' => is_scalar($in['error'] ?? null) ? (string)$in['error'] : null, 'parent_task_id' => $parent['id'] ?? null,
-            'duration_ms' => isset($in['duration_ms']) ? (int)$in['duration_ms'] : null,
-        ], fn($v) => $v !== null), $blocked);
-        if ($blocked !== '') return self::refusalAnswer($blocked);   // completed, or sent for approval, by a concurrent callback after the check above
-        if ($cmd) { AiTaskCommandService::noteReported($cmd); if (!$cmd['agent_id']) AiTaskCommandService::adopt($cmd, $agent); }
+        // ARL (spec rev 6 D1-C): the reporting employee's row is share-locked and re-checked before the first write; the task, its delivery state
+        // and an adoption are written in that one transaction. A pause / rename that is in progress waits for it, or it waits and then refuses.
+        try { $res = AgentRowLock::run($aid, function (?array $locked) use ($aid, $agent, $cmd, $ext, $refs, $title, $in, $status, $conv, $out, $parent) {
+            if (!$locked) return [404, ['ok' => false, 'error' => 'Unknown agent. Use the agent ID shown on its AI Employees page.']];
+            if ($locked['status'] === 'planned') return [409, ['ok' => false, 'error' => 'This AI employee is still a planned role. Activate it on the AI Employees dashboard first.', 'reason' => 'planned']];
+            if ($locked['status'] === 'paused') return [409, ['ok' => false, 'error' => 'This AI employee is paused on the dashboard.', 'reason' => 'paused']];
+            if ((string)$locked['slug'] !== (string)$agent['slug']) return [409, ['ok' => false, 'error' => 'This AI employee was changed a moment ago. Send the report again.', 'reason' => 'agent_changed']];
+            if ($cmd && !$cmd['agent_id']) { try { AiTaskCommandService::assertAgentAllowed($locked); } catch (\InvalidArgumentException $e) { return [409, ['ok' => false, 'error' => $e->getMessage(), 'reason' => 'agent_not_allowed']]; } }
+            $id = self::upsertTask($aid, array_filter([
+                'retry_only' => $cmd !== null ? true : null, 'external_id' => $ext, 'refs' => $refs, 'title' => $title !== '' ? $title : null, 'kind' => is_string($in['kind'] ?? null) ? preg_replace('/[^a-z0-9_ -]/i', '', $in['kind']) : null,
+                'status' => $status, 'progress' => isset($in['progress']) ? (int)$in['progress'] : null, 'conversation_id' => $conv,
+                'input' => is_scalar($in['input'] ?? null) ? (string)$in['input'] : null, 'output' => is_scalar($out) ? (string)$out : null,
+                'error' => is_scalar($in['error'] ?? null) ? (string)$in['error'] : null, 'parent_task_id' => $parent['id'] ?? null,
+                'duration_ms' => isset($in['duration_ms']) ? (int)$in['duration_ms'] : null,
+            ], fn($v) => $v !== null), $blocked);
+            if ($blocked !== '') return self::refusalAnswer($blocked);   // completed, or sent for approval, by a concurrent callback after the check above
+            if ($cmd) { AiTaskCommandService::noteReported($cmd); if (!$cmd['agent_id']) AiTaskCommandService::adopt($cmd, $agent); }
+            return $id;
+        }); } catch (AgentRowLockBusy $e) { return [503, ['ok' => false, 'error' => $e->getMessage(), 'reason' => 'busy']]; }   // rolled back: nothing written, n8n may send it again
+        if (is_array($res)) return $res;   // refused under the lock: nothing was written
+        $id = (int)$res;
         if ($parent && !$exists) self::event((int)$parent['agent']['id'], $parent['id'], $parent['agent']['name'] . ' handed “' . mb_substr($title, 0, 120) . '” to ' . $agent['name'], 'handoff', $aid);
         return [200, ['ok' => true, 'task_id' => $id, 'created' => !$exists]];
     }
