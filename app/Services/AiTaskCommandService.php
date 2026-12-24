@@ -87,11 +87,25 @@ final class AiTaskCommandService
     private static function isNora(?array $agent): bool { return $agent !== null && strtolower((string)$agent['slug']) === AiTaskCallbackAuth::AGENT_SLUG; }
 
     /**
-     * SQL condition (r = ai_task_requests, a = its employee) for "may be sent now". Nora: exact slug and active. Everybody else: unchanged.
+     * SQL condition (r = ai_task_requests, a = its employee) for "may be sent now": the employee exists and is active (agent-row lock contract,
+     * spec rev 6 D1-C: no dispatch for a paused, planned or deleted employee); Nora additionally only under her exact slug.
      * A task whose employee was deleted is never sent: nobody can tell any more whether it was Nora's, so it must not fall through to the shared webhook.
-     * It is part of the claiming UPDATE itself, so pausing or deleting Nora between selecting and claiming a task wins.
+     * It is part of the claiming UPDATE itself, and dispatchOne() / notifyOne() re-check it on the agent row held with a shared lock (AgentRowLock).
      */
-    private const SENDABLE = "(r.id IS NOT NULL AND (r.agent_id IS NULL OR (a.id IS NOT NULL AND (a.slug <> '" . AiTaskCallbackAuth::AGENT_SLUG . "' OR (BINARY a.slug = '" . AiTaskCallbackAuth::AGENT_SLUG . "' AND a.status = 'active')))))";
+    private const SENDABLE = "(r.id IS NOT NULL AND (r.agent_id IS NULL OR (a.id IS NOT NULL AND a.status = 'active' AND (a.slug <> '" . AiTaskCallbackAuth::AGENT_SLUG . "' OR BINARY a.slug = '" . AiTaskCallbackAuth::AGENT_SLUG . "'))))";
+
+    /** Agent-row lock re-check for sending (D1-C): the locked row still exists, is active and is the employee the task was read with. */
+    private static function sendableLocked(?array $locked, ?array $agent): bool
+    {
+        return $locked !== null && $agent !== null && (int)$locked['id'] === (int)$agent['id'] && $locked['status'] === 'active' && (string)$locked['slug'] === (string)$agent['slug'];
+    }
+
+    /** Agent-row lock re-check for new work (D1-C): the same rules as routing, applied to the row held with a shared lock. */
+    private static function assertLockedCanTakeWork(?array $locked): void
+    {
+        if (!$locked) throw new \InvalidArgumentException('That AI employee does not exist.');
+        self::assertCanTakeWork($locked);
+    }
 
     // ------------------------------------------------------------------ submit
     /**
@@ -115,7 +129,9 @@ final class AiTaskCommandService
         $uuid = self::uuid();
         $type = $instruction !== '' && $audio ? 'mixed' : ($audio ? 'voice' : 'text');
         try {
-            $id = (int)db_transaction(function () use ($userId, $uuid, $instruction, $type, $audio, $route, $key, $draft) {
+            // ARL: the routed employee's row is share-locked and re-checked before the first write; held until COMMIT.
+            $id = (int)AgentRowLock::run(!$draft && $route['agent'] ? (int)$route['agent']['id'] : null, function (?array $locked) use ($userId, $uuid, $instruction, $type, $audio, $route, $key, $draft) {
+                if (!$draft && $route['agent']) self::assertLockedCanTakeWork($locked);
                 $pdo = db();
                 $pdo->prepare('INSERT INTO ai_task_requests (command_uuid,user_id,instruction,input_type,audio_path,audio_mime,audio_size,requested_agent_id,requested_department,agent_id,department,
                                    routing_method,routing_reason,status,dispatch_status,next_attempt_at,idempotency_key,created_at,submitted_at,updated_at)
@@ -132,7 +148,7 @@ final class AiTaskCommandService
             throw $e;
         }
         AuditService::log($draft ? 'ai.command_draft' : 'ai.command_submit', 'ai_command', $id, ($draft ? 'draft saved' : 'queued') . ' · ' . $type . ($route['agent'] ? ' · ' . $route['agent']['slug'] : ' · unrouted'));
-        if (!$draft) self::dispatchOne($id);   // best effort right away; the cron worker retries what fails
+        if (!$draft) self::dispatchSoon($id);   // best effort right away; the cron worker retries what fails
         return ['command' => self::get($id) ?? [], 'duplicate' => false];
     }
 
@@ -144,14 +160,15 @@ final class AiTaskCommandService
         $instruction = array_key_exists('instruction', $in) ? self::cleanInstruction((string)$in['instruction']) : (string)$row['instruction'];
         if ($instruction === '' && !$row['audio_path']) throw new \InvalidArgumentException('Write an instruction or record a voice task.');
         $route = self::route($instruction, (int)($in['agent_id'] ?? $row['requested_agent_id'] ?? 0), trim((string)($in['department'] ?? $row['requested_department'] ?? '')));
-        db_transaction(function () use ($id, $row, $instruction, $route) {
+        AgentRowLock::run($route['agent'] ? (int)$route['agent']['id'] : null, function (?array $locked) use ($id, $row, $instruction, $route) {
+            if ($route['agent']) self::assertLockedCanTakeWork($locked);   // ARL re-check on the share-locked row
             db()->prepare("UPDATE ai_task_requests SET instruction=?, requested_agent_id=?, requested_department=?, agent_id=?, department=?, routing_method=?, routing_reason=?,
                                   status='queued', dispatch_status=?, next_attempt_at=NOW(), submitted_at=NOW(), updated_at=NOW() WHERE id=? AND status='draft'")
                 ->execute([$instruction, $route['requested_agent'], $route['requested_department'], $route['agent']['id'] ?? null, $route['department'], $route['method'], $route['reason'], $route['method'] === 'pending' ? 'unrouted' : 'pending', $id]);
             if ($route['agent']) self::openTask($route['agent'], (string)$row['command_uuid'], $instruction, (string)$row['input_type']);
         });
         AuditService::log('ai.command_submit', 'ai_command', $id, 'draft submitted');
-        self::dispatchOne($id);
+        self::dispatchSoon($id);
         return self::get($id) ?? [];
     }
 
@@ -312,8 +329,17 @@ final class AiTaskCommandService
                 OR (r.dispatch_status='sending' AND r.dispatch_locked_at < NOW() - INTERVAL " . self::STALE_LOCK_MINUTES . " MINUTE)) AND " . self::SENDABLE . ' ORDER BY r.id LIMIT ' . max(1, $max));
         $st->execute();
         $n = 0;
-        foreach ($st->fetchAll(\PDO::FETCH_COLUMN) as $id) if (self::dispatchOne((int)$id)) $n++;
+        foreach ($st->fetchAll(\PDO::FETCH_COLUMN) as $id) {
+            try { if (self::dispatchOne((int)$id)) $n++; }
+            catch (AgentRowLockBusy $e) { log_error("ai task $id not dispatched: " . $e->getMessage()); }   // rolled back; the next run tries again
+        }
         return $n;
+    }
+
+    /** Inline delivery right after a web action: best effort. A lock conflict only postpones it to the cron worker (the action itself is already committed). */
+    private static function dispatchSoon(int $id): void
+    {
+        try { self::dispatchOne($id); } catch (AgentRowLockBusy $e) { log_error("ai task $id dispatch deferred: " . $e->getMessage()); }
     }
 
     /** One delivery attempt. @return bool true when n8n accepted the task */
@@ -323,11 +349,16 @@ final class AiTaskCommandService
         $row = self::row($id);
         $agent = $row && $row['agent_id'] ? AiAgentService::find((int)$row['agent_id']) : null;
         if (!$row || ($row['agent_id'] && !$agent)) return false;
-        $claim = db()->prepare("UPDATE ai_task_requests r LEFT JOIN ai_agents a ON a.id=r.agent_id
-                                SET r.dispatch_status='sending', r.dispatch_locked_at=NOW(), r.dispatch_attempts=r.dispatch_attempts+1
-                                WHERE r.id=? AND r.status='queued' AND (r.dispatch_status IN ('pending','retry','not_configured') OR (r.dispatch_status='sending' AND r.dispatch_locked_at < NOW() - INTERVAL " . self::STALE_LOCK_MINUTES . ' MINUTE)) AND r.agent_id <=> ? AND ' . self::SENDABLE);
-        $claim->execute([$id, $row['agent_id']]);
-        if ($claim->rowCount() !== 1) return false;
+        // ARL: the claim is its own transaction holding a shared lock on the employee's row; the HTTP call happens after COMMIT, outside it.
+        $claimed = AgentRowLock::run($row['agent_id'] ? (int)$row['agent_id'] : null, function (?array $locked) use ($id, $row, $agent): bool {
+            if ($row['agent_id'] && !self::sendableLocked($locked, $agent)) return false;   // paused / deleted / changed: nothing is claimed or sent
+            $claim = db()->prepare("UPDATE ai_task_requests r LEFT JOIN ai_agents a ON a.id=r.agent_id
+                                    SET r.dispatch_status='sending', r.dispatch_locked_at=NOW(), r.dispatch_attempts=r.dispatch_attempts+1
+                                    WHERE r.id=? AND r.status='queued' AND (r.dispatch_status IN ('pending','retry','not_configured') OR (r.dispatch_status='sending' AND r.dispatch_locked_at < NOW() - INTERVAL " . self::STALE_LOCK_MINUTES . ' MINUTE)) AND r.agent_id <=> ? AND ' . self::SENDABLE);
+            $claim->execute([$id, $row['agent_id']]);
+            return $claim->rowCount() === 1;
+        });
+        if (!$claimed) return false;
         $row = self::row($id);
         $nora = self::isNora($agent);
         [$cfg, $url] = self::config($nora);   // the webhook and its credential follow the task's employee
@@ -476,12 +507,15 @@ final class AiTaskCommandService
                 'sent' => 'Delivered to n8n — waiting for it to start.',
                 default => 'Queued — waiting to be sent to n8n.',
             };
-            if (in_array($r['dispatch_status'], ['pending', 'retry', 'not_configured'], true) && strtolower((string)$r['agent_slug']) === AiTaskCallbackAuth::AGENT_SLUG && $r['agent_status'] !== 'active')
-                $info = 'On hold — ' . $r['agent_name'] . ' is not active. The task stays queued and is sent once Nora is active again.';
+            if (in_array($r['dispatch_status'], ['pending', 'retry', 'not_configured'], true) && $r['agent_slug'] !== null && $r['agent_status'] !== 'active')
+                $info = 'On hold — ' . $r['agent_name'] . ' is not active. The task stays queued and is sent once '
+                    . (strtolower((string)$r['agent_slug']) === AiTaskCallbackAuth::AGENT_SLUG ? 'Nora' : $r['agent_name']) . ' is active again.';
             if ($r['agent_id'] && $r['agent_slug'] === null) $info = 'On hold — the AI employee this task was for no longer exists, so it is not sent to anyone. Cancel it and submit a new task.';
         }
         $me = function_exists('auth_user') ? (auth_user()['id'] ?? null) : null; $own = $me !== null && $r['user_id'] !== null && (int)$me === (int)$r['user_id'];
-        $can = ['decide' => $eff === 'awaiting_approval', 'approve' => $eff === 'awaiting_approval' && !$own, 'own_task' => $own, 'assign' => $pending, 'cancel' => in_array($eff, ['draft', 'queued', 'running', 'awaiting_approval'], true), 'retry' => $eff === 'failed' && (int)$r['retries'] < self::MAX_RETRIES, 'submit' => $eff === 'draft'];
+        // Strict pause: a decision on a paused (not active) employee's task is refused by decide() (409 agent_paused, the authority); the page only mirrors it.
+        $decidePaused = $eff === 'awaiting_approval' && $r['agent_slug'] !== null && $r['agent_status'] !== 'active';
+        $can = ['decide' => $eff === 'awaiting_approval', 'decide_paused' => $decidePaused, 'approve' => $eff === 'awaiting_approval' && !$own && !$decidePaused, 'own_task' => $own, 'assign' => $pending, 'cancel' => in_array($eff, ['draft', 'queued', 'running', 'awaiting_approval'], true), 'retry' => $eff === 'failed' && (int)$r['retries'] < self::MAX_RETRIES, 'submit' => $eff === 'draft'];
         return [
             'id' => (int)$r['id'], 'uuid' => $r['command_uuid'], 'instruction' => $r['instruction'], 'input_type' => $r['input_type'], 'status' => $eff, 'pending_assignment' => $pending, 'submitted_by' => $r['user_name'] ?? null, 'started_at' => $r['t_started'] ?? null, 'finished_at' => $r['t_finished'] ?? null,
             'duration_ms' => isset($r['t_duration']) ? (int)$r['t_duration'] : null, 'output' => $r['t_output'] ?? null,
@@ -628,6 +662,9 @@ final class AiTaskCommandService
         $row = self::row($cmdId);
         if (!$row) throw new \InvalidArgumentException('Task not found.');
         if ($row['status'] === 'cancelled') throw new \InvalidArgumentException('This task was cancelled.');
+        // Strict pause (Option B): a paused employee's task cannot be decided. Checked here first (unlocked) so a refused decision writes nothing at all —
+        // not even the four-eyes audit row — and again under the agent-row lock below, which is authoritative.
+        if ($row['agent_id']) AgentPausedException::assertActive(AiAgentService::find((int)$row['agent_id']));
         // Four-eyes: whoever submitted a task can never be the one who lets it run. (Rejecting or asking for changes on your own task is harmless and stays possible.)
         if ($decision === 'approve' && $userId > 0 && (int)$row['user_id'] === $userId) {
             AuditService::log('ai.command_self_approval_refused', 'ai_command', $cmdId, 'submitter tried to approve their own task');
@@ -639,10 +676,17 @@ final class AiTaskCommandService
         $label = self::DECISIONS[$decision];
         $tid = self::taskId((string)$row['command_uuid']);
         if (!$tid) throw new \InvalidArgumentException('This task is not waiting for approval.');
-        $approvalId = (int)db_transaction(function () use ($row, $tid, $decision, $label, $note, $userId, $userName, $cmdId) {
+        $owner = db()->prepare('SELECT agent_id FROM ai_agent_tasks WHERE id=?'); $owner->execute([$tid]); $owner = (int)$owner->fetchColumn();
+        if (!$owner) throw new \InvalidArgumentException('This task is not waiting for approval.');
+        // ARL: the task's employee is share-locked first, then the task row. Strict pause: the locked row must be active — a paused (or planned)
+        // employee's task is refused before any write; a deleted employee's task cannot be decided either.
+        $approvalId = (int)AgentRowLock::run($owner, function (?array $locked) use ($row, $tid, $owner, $decision, $label, $note, $userId, $userName, $cmdId) {
+            if (!$locked) throw new \InvalidArgumentException('This task is not waiting for approval (its AI employee no longer exists).');
+            AgentPausedException::assertActive($locked);
             $t = db()->prepare('SELECT * FROM ai_agent_tasks WHERE id=? FOR UPDATE'); $t->execute([$tid]);
             $t = $t->fetch();
             if (!$t || $t['status'] !== 'needs_approval') throw new \InvalidArgumentException('This task is not waiting for approval (any more). Someone may have decided it a moment ago.');
+            if ((int)$t['agent_id'] !== $owner) throw new \InvalidArgumentException('This task was changed a moment ago. Reload and try again.');
             $next = $decision === 'reject' ? 'cancelled' : 'running';
             $why = $decision === 'reject' ? 'Rejected by ' . $userName . ': ' . $note : null;
             $u = db()->prepare("UPDATE ai_agent_tasks SET decision=?, decision_note=?, decided_by=?, decided_at=NOW(), status=?, finished_at=IF(?='cancelled',NOW(),NULL), error=IF(?='cancelled',?,error), updated_at=NOW()
@@ -659,7 +703,7 @@ final class AiTaskCommandService
             return $aid;
         });
         AuditService::log('ai.command_' . $label, 'ai_command', $cmdId, ($note !== '' ? mb_substr($note, 0, 200) : 'no note'));
-        self::notifyOne($approvalId);
+        try { self::notifyOne($approvalId); } catch (AgentRowLockBusy $e) { log_error("ai decision notice $approvalId deferred: " . $e->getMessage()); }   // stored; the cron worker sends it
         return self::get($cmdId) ?? [];
     }
 
@@ -670,7 +714,10 @@ final class AiTaskCommandService
                            WHERE ((p.notify_status IN ('pending','retry','not_configured') AND p.notify_next_at <= NOW())
                            OR (p.notify_status='sending' AND p.notify_locked_at < NOW() - INTERVAL " . self::STALE_LOCK_MINUTES . " MINUTE)) AND " . self::SENDABLE . ' ORDER BY p.id LIMIT ' . max(1, $max));
         $n = 0;
-        foreach ($st->fetchAll(\PDO::FETCH_COLUMN) as $id) if (self::notifyOne((int)$id)) $n++;
+        foreach ($st->fetchAll(\PDO::FETCH_COLUMN) as $id) {
+            try { if (self::notifyOne((int)$id)) $n++; }
+            catch (AgentRowLockBusy $e) { log_error("ai decision notice $id not sent: " . $e->getMessage()); }   // rolled back; the next run tries again
+        }
         return $n;
     }
 
@@ -681,11 +728,16 @@ final class AiTaskCommandService
         $row = $a ? self::row((int)$a['command_id']) : null;
         $agent = $row && $row['agent_id'] ? AiAgentService::find((int)$row['agent_id']) : null;
         if (!$row || ($row['agent_id'] && !$agent)) return false;
-        $claim = db()->prepare("UPDATE ai_task_approvals p LEFT JOIN ai_task_requests r ON r.id=p.command_id LEFT JOIN ai_agents a ON a.id=r.agent_id
-                                SET p.notify_status='sending', p.notify_locked_at=NOW(), p.notify_attempts=p.notify_attempts+1
-                                WHERE p.id=? AND (p.notify_status IN ('pending','retry','not_configured') OR (p.notify_status='sending' AND p.notify_locked_at < NOW() - INTERVAL " . self::STALE_LOCK_MINUTES . ' MINUTE)) AND r.agent_id <=> ? AND ' . self::SENDABLE);
-        $claim->execute([$id, $row['agent_id']]);
-        if ($claim->rowCount() !== 1) return false;
+        // ARL: same contract as dispatchOne(): shared lock on the employee's row, re-check, claim, COMMIT; the HTTP call happens afterwards.
+        $claimed = AgentRowLock::run($row['agent_id'] ? (int)$row['agent_id'] : null, function (?array $locked) use ($id, $row, $agent): bool {
+            if ($row['agent_id'] && !self::sendableLocked($locked, $agent)) return false;
+            $claim = db()->prepare("UPDATE ai_task_approvals p LEFT JOIN ai_task_requests r ON r.id=p.command_id LEFT JOIN ai_agents a ON a.id=r.agent_id
+                                    SET p.notify_status='sending', p.notify_locked_at=NOW(), p.notify_attempts=p.notify_attempts+1
+                                    WHERE p.id=? AND (p.notify_status IN ('pending','retry','not_configured') OR (p.notify_status='sending' AND p.notify_locked_at < NOW() - INTERVAL " . self::STALE_LOCK_MINUTES . ' MINUTE)) AND r.agent_id <=> ? AND ' . self::SENDABLE);
+            $claim->execute([$id, $row['agent_id']]);
+            return $claim->rowCount() === 1;
+        });
+        if (!$claimed) return false;
         $a = db()->prepare('SELECT * FROM ai_task_approvals WHERE id=?'); $a->execute([$id]); $a = $a->fetch();
         $nora = self::isNora($agent);
         [$cfg, $url] = self::config($nora);
@@ -744,7 +796,8 @@ final class AiTaskCommandService
             try { $route = self::route((string)$row['instruction'], (int)$row['requested_agent_id'], (string)($row['requested_department'] ?? '')); }
             catch (\InvalidArgumentException) { continue; }   // e.g. the chosen department is locked again: stay pending
             if ($route['method'] === 'pending') { if ($route['reason'] !== $row['routing_reason']) db()->prepare('UPDATE ai_task_requests SET routing_reason=?, department=?, updated_at=NOW() WHERE id=? AND dispatch_status=\'unrouted\'')->execute([$route['reason'], $route['department'], $id]); continue; }
-            if (self::applyRoute((int)$id, $route)) $n++;
+            try { if (self::applyRoute((int)$id, $route)) $n++; }
+            catch (\InvalidArgumentException | AgentRowLockBusy $e) { continue; }   // the employee changed under the lock: stay pending, try again next run
         }
         return $n;
     }
@@ -765,7 +818,8 @@ final class AiTaskCommandService
     /** Move an unrouted task into the normal queue under the given route, then try to deliver it. */
     private static function applyRoute(int $id, array $route): bool
     {
-        $ok = (bool)db_transaction(function () use ($id, $route) {
+        $ok = (bool)AgentRowLock::run(!empty($route['agent']) ? (int)$route['agent']['id'] : null, function (?array $locked) use ($id, $route) {
+            if (!empty($route['agent'])) self::assertLockedCanTakeWork($locked);   // ARL re-check on the share-locked row
             $u = db()->prepare("UPDATE ai_task_requests SET agent_id=?, department=?, routing_method=?, routing_reason=?, dispatch_status='pending', next_attempt_at=NOW(), updated_at=NOW()
                                 WHERE id=? AND status='queued' AND dispatch_status='unrouted'");
             $u->execute([$route['agent']['id'] ?? null, $route['department'] ?? null, $route['method'], $route['reason'], $id]);
@@ -773,7 +827,7 @@ final class AiTaskCommandService
             if (!empty($route['agent'])) { $row = self::row($id); self::openTask($route['agent'], (string)$row['command_uuid'], (string)$row['instruction'], (string)$row['input_type']); }
             return true;
         });
-        if ($ok) self::dispatchOne($id);
+        if ($ok) self::dispatchSoon($id);
         return $ok;
     }
 
@@ -802,11 +856,14 @@ final class AiTaskCommandService
         if ($v['status'] !== 'failed') throw new \InvalidArgumentException('Only a failed task can be retried.');
         if ($v['retries'] >= self::MAX_RETRIES) throw new \InvalidArgumentException('This task has already been retried ' . self::MAX_RETRIES . ' times. Submit a new task instead.');
         $row = self::row($id);
-        db_transaction(function () use ($id, $row) {
+        // ARL: a retry is new work for the task's employee. Its row is share-locked and re-checked first; a paused, planned or deleted employee
+        // gets no retry (nothing is re-queued or sent).
+        AgentRowLock::run($row['agent_id'] ? (int)$row['agent_id'] : null, function (?array $locked) use ($id, $row) {
+            if ($row['agent_id']) self::assertLockedCanTakeWork($locked);
             // Everything checked above is checked again here under row locks; any refusal rolls the whole Retry back.
             $u = db()->prepare("UPDATE ai_task_requests SET status='queued', dispatch_status='pending', dispatch_attempts=0, dispatch_error=NULL, error=NULL, next_attempt_at=NOW(), dispatch_locked_at=NULL,
-                                  run=run+1, retries=retries+1, updated_at=NOW() WHERE id=? AND status<>'cancelled' AND retries<?");
-            $u->execute([$id, self::MAX_RETRIES]);
+                                  run=run+1, retries=retries+1, updated_at=NOW() WHERE id=? AND status<>'cancelled' AND retries<? AND agent_id <=> ?");   // bound to the employee that is locked
+            $u->execute([$id, self::MAX_RETRIES, $row['agent_id']]);
             if ($u->rowCount() !== 1) throw new \InvalidArgumentException('This task was changed a moment ago and can no longer be retried.');
             if ($tid = self::taskId((string)$row['command_uuid'])) {
                 $t = db()->prepare('SELECT status, output FROM ai_agent_tasks WHERE id=? FOR UPDATE'); $t->execute([$tid]); $t = $t->fetch();   // waits for a callback that is being written right now
@@ -820,7 +877,7 @@ final class AiTaskCommandService
             }
         });
         AuditService::log('ai.command_retry', 'ai_command', $id, 'retry');
-        self::dispatchOne($id);
+        self::dispatchSoon($id);
         return self::get($id) ?? [];
     }
 

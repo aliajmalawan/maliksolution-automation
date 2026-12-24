@@ -25,13 +25,17 @@ $dispatch = ['pending' => 'Waiting to be sent', 'sending' => 'Sending', 'sent' =
   <?php if ($t['can']['decide']): ?>
   <section class="ai-board-card tone-approval" aria-labelledby="apprTitle"><h2 id="apprTitle">Your approval is needed</h2>
     <p class="mb-2">The AI employee finished its part and is waiting for a person. The task stays pending until you decide; n8n cannot continue it on its own.</p>
+    <?php $paused = !empty($t['can']['decide_paused']); $off = $paused ? ' disabled aria-disabled="true" title="' . e(($t['agent']['name'] ?? 'The AI employee') . ' is paused') . '"' : ''; ?>
+    <?php if ($paused): ?><div class="alert alert-warning py-2 mb-2" role="status" data-decide-paused><i class="fa-solid fa-circle-pause" aria-hidden="true"></i>
+      <b><?= e($t['agent']['name'] ?? 'This AI employee') ?> is paused.</b> Approve, reject and request changes are not possible while it is paused — nothing would be saved or sent. Resume the AI employee first, then decide.</div><?php endif; ?>
     <label for="apprNote" class="small fw-semibold">Note <span class="text-muted">(required to reject or request changes)</span></label>
-    <textarea id="apprNote" class="form-control mb-2" rows="2" maxlength="500" data-board-note placeholder="Reason or what should change…"></textarea>
+    <textarea id="apprNote" class="form-control mb-2" rows="2" maxlength="500" data-board-note placeholder="Reason or what should change…"<?= $paused ? ' disabled' : '' ?>></textarea>
     <div class="d-flex gap-2 flex-wrap">
-      <?php if ($t['can']['approve']): ?><button type="button" class="btn btn-success" data-board-decide="approve" data-id="<?= (int)$t['id'] ?>"><i class="fa-solid fa-check" aria-hidden="true"></i> Approve</button>
+      <?php if ($paused): ?><button type="button" class="btn btn-success" disabled aria-disabled="true" data-board-decide-off="approve"><i class="fa-solid fa-check" aria-hidden="true"></i> Approve</button>
+      <?php elseif ($t['can']['approve']): ?><button type="button" class="btn btn-success" data-board-decide="approve" data-id="<?= (int)$t['id'] ?>"><i class="fa-solid fa-check" aria-hidden="true"></i> Approve</button>
       <?php else: ?><span class="small text-muted align-self-center" data-self-approval-note><i class="fa-solid fa-lock" aria-hidden="true"></i> You submitted this task: another administrator must approve it.</span><?php endif; ?>
-      <button type="button" class="btn btn-outline-primary" data-board-decide="changes" data-id="<?= (int)$t['id'] ?>"><i class="fa-solid fa-pen" aria-hidden="true"></i> Request changes</button>
-      <button type="button" class="btn btn-outline-danger" data-board-decide="reject" data-id="<?= (int)$t['id'] ?>"><i class="fa-solid fa-xmark" aria-hidden="true"></i> Reject</button></div></section>
+      <button type="button" class="btn btn-outline-primary" data-board-decide="changes" data-id="<?= (int)$t['id'] ?>"<?= $off ?>><i class="fa-solid fa-pen" aria-hidden="true"></i> Request changes</button>
+      <button type="button" class="btn btn-outline-danger" data-board-decide="reject" data-id="<?= (int)$t['id'] ?>"<?= $off ?>><i class="fa-solid fa-xmark" aria-hidden="true"></i> Reject</button></div></section>
   <?php endif; ?>
 
   <?php if ($t['can']['assign']): ?>

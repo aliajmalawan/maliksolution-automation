@@ -990,11 +990,37 @@ t($waited && !$log($n1) && $cmdRow($n1)['dispatch_status'] === 'pending', 'race:
 // decisions
 $decide = fn(string $who, int $id, string $d, string $note = '') => $web($who, 'POST', '/ai-employees/command/decide', ['id' => $id, 'decision' => $d, 'note' => $note]);
 $pdo->exec("UPDATE ai_agents SET status='active' WHERE id=$NORA"); $na2 = $mkNora('Isolation approval'); $report(['agent' => 'nora-ai-csr', 'external_id' => $na2, 'status' => 'needs_approval', 'output' => 'Draft']); $cid = (int)$cmdRow($na2)['id']; $n8n('reset');
-$pdo->exec("UPDATE ai_agents SET status='paused' WHERE id=$NORA"); $decide('root', $cid, 'approve', 'ok'); $cron();
-$ap = $all('SELECT * FROM ai_task_approvals WHERE command_id=? ORDER BY id DESC LIMIT 1', [$cid])[0] ?? [];
-t(!$log($na2) && ($ap['notify_status'] ?? '') === 'pending' && (int)$ap['notify_attempts'] === 0, 'Nora paused: an approval decision is stored but its notice is held');
-$pdo->exec("UPDATE ai_agents SET status='active' WHERE id=$NORA"); $cron();
+// Strict pause (Option B): a paused employee's task cannot be decided at all — refused with 409 agent_paused, nothing written, nothing sent.
+$pdo->exec("UPDATE ai_agents SET status='paused' WHERE id=$NORA");
+$snap = fn() => [(int)$one('SELECT COUNT(*) FROM ai_task_approvals WHERE command_id=?', [$cid]), $cmdRow($na2)['status'], $cmdRow($na2)['updated_at'],
+                 $all('SELECT status, decision, decided_by, decided_at, updated_at FROM ai_agent_tasks WHERE external_id=?', [$na2]),
+                 (int)$one("SELECT COUNT(*) FROM audit_logs WHERE action LIKE 'ai.command_%' OR action LIKE 'ai.task_%'"), (int)$one('SELECT COUNT(*) FROM ai_agent_events')];
+$s0 = $snap(); $codes = [];
+foreach ([['root', 'approve', 'ok'], ['root', 'reject', 'not now'], ['root', 'changes', 'shorter please'], ['adm', 'approve', 'ok']] as [$who, $dd, $nn]) { $r = $decide($who, $cid, $dd, $nn); $codes[] = $r['code'] . '/' . ($r['json']['reason'] ?? ''); }
+t($codes === array_fill(0, 4, '409/agent_paused'), 'Nora paused: approve, reject and request changes are all refused with 409 agent_paused (also for the submitter: no self-approval audit row) (' . implode(',', $codes) . ')');
+t(str_contains((string)($r['json']['error'] ?? ''), 'paused') && str_contains((string)($r['json']['error'] ?? ''), 'nothing was saved or sent'), '…with a clear message');
+$cron(); t($snap() === $s0, '…no approval row, no task or command status change, no event, no audit row');
+t(!$log($na2) && !array_filter($n8n('log') ?: [], fn($d) => ($d['type'] ?? '') === 'ai.task.decision'), '…and no notice is sent anywhere, not even by the worker');
+$pg = $web('root', 'GET', '/ai-employees/command-tasks/view?id=' . $cid)['body']; $li = $listed($na2);
+t(str_contains($pg, 'data-decide-paused') && str_contains($pg, 'is paused.') && !str_contains($pg, 'data-board-decide="approve"') && (bool)preg_match('/data-board-decide="reject"[^>]*\sdisabled/', $pg) && (bool)preg_match('/data-board-decide="changes"[^>]*\sdisabled/', $pg)
+  && (bool)preg_match('/data-board-note[^>]*\sdisabled/', $pg), 'UI: the task page says the employee is paused; Approve, Reject, Request changes and the note are disabled');
+t(($li['can']['decide_paused'] ?? false) === true && ($li['can']['approve'] ?? true) === false && ($li['can']['decide'] ?? false) === true, 'UI: the list marks the decision as paused (the backend 409 stays the authority)');
+$pdo->exec("UPDATE ai_agents SET status='active' WHERE id=$NORA");
+$pg = $web('root', 'GET', '/ai-employees/command-tasks/view?id=' . $cid)['body'];
+t(!str_contains($pg, 'data-decide-paused') && str_contains($pg, 'data-board-decide="approve"') && !preg_match('/data-board-decide="reject"[^>]*\sdisabled/', $pg), 'UI: resumed → the normal decision buttons are back');
+$r = $decide('root', $cid, 'approve', 'ok'); $cron();
+t($r['code'] === 200 && (int)$one('SELECT COUNT(*) FROM ai_task_approvals WHERE command_id=?', [$cid]) === 1, 'resumed: the same decision now works and is stored once');
 $d = $log($na2); t(count($d) === 1 && $d[0]['path'] === '/nora-tasks' && $d[0]['type'] === 'ai.task.decision', "active again: the decision goes to Nora's webhook only");
+// a notice that was still owed when Nora was paused (decided while active, n8n not reached yet): held during the pause, sent once after resume
+$na3 = $mkNora('Held notice'); $report(['agent' => 'nora-ai-csr', 'external_id' => $na3, 'status' => 'needs_approval', 'output' => 'Draft']); $c3 = (int)$cmdRow($na3)['id'];
+$decide('root', $c3, 'approve', 'ok'); $ap3 = (int)$one('SELECT MAX(id) FROM ai_task_approvals WHERE command_id=?', [$c3]);
+$pdo->exec("UPDATE ai_task_approvals SET notify_status='retry', notify_attempts=1, notify_locked_at=NULL, notify_next_at=NOW() - INTERVAL 1 SECOND WHERE id=$ap3");
+$pdo->exec("UPDATE ai_agents SET status='paused' WHERE id=$NORA"); $n8n('reset'); $cron(); $cron();
+$p3 = $all('SELECT notify_status, notify_attempts FROM ai_task_approvals WHERE id=?', [$ap3])[0];
+t(!$log($na3) && $p3['notify_status'] === 'retry' && (int)$p3['notify_attempts'] === 1 && \App\Services\AiTaskCommandService::notifyOne($ap3) === false, 'pending notice + pause: held — not sent, no attempt used, notifyOne() refuses');
+$pdo->exec("UPDATE ai_agents SET status='active' WHERE id=$NORA"); $cron(); $cron();
+$d3 = array_values(array_filter($log($na3), fn($x) => ($x['type'] ?? '') === 'ai.task.decision')); $p3 = $all('SELECT notify_status FROM ai_task_approvals WHERE id=?', [$ap3])[0];
+t(count($d3) === 1 && $d3[0]['path'] === '/nora-tasks' && $p3['notify_status'] === 'sent', 'resumed: the held notice is sent exactly once, to Nora\'s webhook (' . $p3['notify_status'] . ')');
 $sa2 = $post('adm', ['instruction' => 'Isolation approval other', 'agent_id' => $SALES])['json']['command'] ?? []; $report(['agent' => 'fx-sales', 'external_id' => $sa2['uuid'], 'status' => 'needs_approval', 'output' => 'Draft']); $n8n('reset'); $decide('root', (int)$sa2['id'], 'approve', 'ok');
 t(array_column($log($sa2['uuid']), 'path') === ['/ai-tasks'], "another employee's decision still goes to the existing webhook");
 $pl = \App\Services\AiTaskCommandService::payload(['agent_id' => null, 'department' => 'Customer Support', 'requested_department' => null] + $cmdRow($s1)); $cand = array_column($pl['routing']['candidates'] ?? [], 'slug');
@@ -1356,7 +1382,11 @@ g('Follow-up M1: a deleted employee\'s tasks are never sent anywhere');
 $requeue = fn(string $uuid) => $pdo->exec("UPDATE ai_task_requests SET status='queued', dispatch_status='pending', dispatch_attempts=0, dispatch_locked_at=NULL, next_attempt_at=NOW() - INTERVAL 1 SECOND WHERE command_uuid=" . $pdo->quote($uuid));
 $noraRow = $all("SELECT * FROM ai_agents WHERE id=$NORA")[0]; $restore = function () use ($noraRow, $exec) { $exec('INSERT INTO ai_agents (`' . implode('`,`', array_keys($noraRow)) . '`) VALUES (' . implode(',', array_fill(0, count($noraRow), '?')) . ')', array_values($noraRow)); };
 $t1 = $mkNora('Confidential Nora instruction'); $t2 = $mkNora('Nora stale lock'); $t3 = $mkNora('Nora decision'); $report(['agent' => 'nora-ai-csr', 'external_id' => $t3, 'status' => 'needs_approval', 'output' => 'Draft']);
-$pdo->exec("UPDATE ai_agents SET status='paused' WHERE id=$NORA"); $decide('root', (int)$cmdRow($t3)['id'], 'approve', 'ok'); $apId = (int)$one('SELECT MAX(id) FROM ai_task_approvals'); $pdo->exec("UPDATE ai_agents SET status='active' WHERE id=$NORA");
+$pdo->exec("UPDATE ai_agents SET status='paused' WHERE id=$NORA"); $a0 = (int)$one('SELECT COUNT(*) FROM ai_task_approvals'); $r = $decide('root', (int)$cmdRow($t3)['id'], 'approve', 'ok');
+t($r['code'] === 409 && ($r['json']['reason'] ?? '') === 'agent_paused' && (int)$one('SELECT COUNT(*) FROM ai_task_approvals') === $a0, 'strict pause: the paused employee\'s decision is refused and stores nothing');
+// a decision made while she was active whose notice is still owed (held, then she is deleted): simulated by putting the sent notice back to pending
+$pdo->exec("UPDATE ai_agents SET status='active' WHERE id=$NORA"); $decide('root', (int)$cmdRow($t3)['id'], 'approve', 'ok'); $apId = (int)$one('SELECT MAX(id) FROM ai_task_approvals');
+$pdo->exec("UPDATE ai_task_approvals SET notify_status='pending', notify_attempts=0, notify_locked_at=NULL, notify_next_at=NOW() WHERE id=$apId");
 $other = (string)($post('adm', ['instruction' => 'Other employee', 'agent_id' => $SALES])['json']['command']['uuid'] ?? ''); $n8n('reset'); foreach ([$t1, $t2, $other] as $x) $requeue($x);
 $pdo->exec("UPDATE ai_task_requests SET dispatch_status='sending', dispatch_locked_at=NOW() - INTERVAL 1 HOUR WHERE command_uuid=" . $pdo->quote($t2));
 $pdo->exec("DELETE FROM ai_agents WHERE id=$NORA"); $cron(); $cron();

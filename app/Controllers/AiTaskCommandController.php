@@ -17,6 +17,7 @@ class AiTaskCommandController
     private static function run(callable $fn): void
     {
         try { $r = $fn(); }
+        catch (\App\Services\AgentPausedException $e) { json_out(['ok' => false, 'error' => $e->getMessage(), 'reason' => \App\Services\AgentPausedException::REASON], 409); }
         catch (\App\Services\SelfApprovalException $e) { json_out(['ok' => false, 'error' => $e->getMessage(), 'reason' => 'self_approval'], 403); }
         catch (\InvalidArgumentException $e) { json_out(['ok' => false, 'error' => $e->getMessage()], 422); }
         catch (\Throwable $e) { log_error('ai command: ' . $e->getMessage()); json_out(['ok' => false, 'error' => 'The task could not be saved. Nothing was sent. Please try again.'], 500); }

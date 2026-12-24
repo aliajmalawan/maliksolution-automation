@@ -203,7 +203,8 @@ class AiAgentController
         $u = auth_user();
         try {
             $r = AiAgentService::decide((int)input('id'), $d, input('note') !== null ? (string)input('note') : null, (int)$u['id'], (string)$u['name']);
-        } catch (\RuntimeException $e) { json_out(['ok' => false, 'error' => $e->getMessage()], 409); }
+        } catch (\App\Services\AgentPausedException $e) { json_out(['ok' => false, 'error' => $e->getMessage(), 'reason' => \App\Services\AgentPausedException::REASON], 409); }
+        catch (\RuntimeException $e) { json_out(['ok' => false, 'error' => $e->getMessage()], 409); }
         AuditService::log('ai.task_' . $r['decision'], 'ai_task', (int)input('id'), (string)input('note'));
         json_out(['ok' => true] + $r);
     }
