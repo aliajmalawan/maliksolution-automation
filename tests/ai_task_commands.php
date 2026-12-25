@@ -9,6 +9,7 @@ if (PHP_SAPI !== 'cli') exit;
 $root = realpath(__DIR__ . '/..');
 chdir($root);
 require_once __DIR__ . '/n8n_guard.php';
+require_once __DIR__ . '/http_diagnostics.php';   // test-only: explains unexpected HTTP answers on STDERR, never changes them
 $keep = in_array('--keep', $argv, true);
 $PA = 8305; $PM = 8304; $PN = 8306;
 $dbName = preg_replace('/[^A-Za-z0-9_]/', '', (string)(getenv('DB_NAME') ?: 'awan_aiemp')) . '_aicmd_test';
@@ -31,6 +32,7 @@ $env = array_merge(getenv(), [
     'N8N_WEBHOOK_URL' => 'https://n8n.example.test/webhook/awan-inbox-csr-events', 'N8N_AI_TASKS_WEBHOOK_URL' => "http://127.0.0.1:$PN/ai-tasks", 'N8N_NORA_TASKS_WEBHOOK_URL' => "http://127.0.0.1:$PN/nora-tasks", 'N8N_NORA_TASK_SECRET' => 'test-nora-secret-' . bin2hex(random_bytes(20)), 'N8N_NORA_DELIVERY_TOKEN' => 'test-nora-delivery-' . bin2hex(random_bytes(20)), 'N8N_WEBHOOK_SECRET' => 'test-secret-' . bin2hex(random_bytes(8)), 'N8N_AI_TASKS_HMAC_KEY' => 'test-hmac-key-' . bin2hex(random_bytes(20)), 'N8N_API_URL' => '', 'N8N_API_KEY' => '', 'SETUP_KEY' => '',
 ]);
 foreach ($env as $k => $v) putenv("$k=$v");
+HttpDiag::addSecrets(array_merge(array_values(array_filter($env, fn($v, $k) => is_string($k) && preg_match('/KEY|SECRET|TOKEN|PASS/', $k), ARRAY_FILTER_USE_BOTH)), [$PW], array_column($CH, 'token')));
 $php = PHP_BINARY; $procs = [];
 $admin = new PDO('mysql:host=127.0.0.1;port=' . (int)(getenv('DB_PORT') ?: 3306) . ';charset=utf8mb4', $dbUser, $dbPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 register_shutdown_function(function () use (&$procs, $admin, $dbName, $keep, $tmp, $root) {
@@ -68,8 +70,10 @@ function http(string $method, string $url, array $o = []): array
     if (isset($o['raw'])) { curl_setopt($ch, CURLOPT_POSTFIELDS, $o['raw']); $h[] = 'Content-Type: application/json'; }
     if (isset($o['form'])) curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($o['form']));
     if ($h) curl_setopt($ch, CURLOPT_HTTPHEADER, $h);
-    $r = curl_exec($ch); $size = curl_getinfo($ch, CURLINFO_HEADER_SIZE); $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE); curl_close($ch);
+    $t0 = microtime(true); $r = curl_exec($ch); $size = curl_getinfo($ch, CURLINFO_HEADER_SIZE); $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    $errno = curl_errno($ch); $err = curl_error($ch); $ctype = (string)curl_getinfo($ch, CURLINFO_CONTENT_TYPE); curl_close($ch);
     $body = substr((string)$r, $size);
+    HttpDiag::observe(HttpDiag::caseId((string)($GLOBALS['group'] ?? ''), __FILE__), $code, $ctype, $errno, $err, microtime(true) - $t0, $body, isset($o['json']) || isset($o['raw']) || ($method !== 'GET' && in_array('Accept: application/json', $h, true)));   // HTML pages fetched with GET are expected to be HTML
     return ['code' => $code, 'body' => $body, 'json' => json_decode($body, true)];
 }
 $APP = "http://127.0.0.1:$PA"; $MOCK = "http://127.0.0.1:$PM";
@@ -111,7 +115,9 @@ $post = function (string $who, array $fields, ?array $file = null, bool $csrf = 
     if ($file) $fields['audio'] = new CURLFile($file[0], $file[1], $file[2]);
     $h = ['X-Requested-With: XMLHttpRequest', 'Accept: application/json']; if ($csrf) $h[] = 'X-CSRF-Token: ' . $S[$who]['csrf'];
     curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => 1, CURLOPT_POST => 1, CURLOPT_POSTFIELDS => $fields, CURLOPT_HTTPHEADER => $h, CURLOPT_COOKIEJAR => $S[$who]['jar'], CURLOPT_COOKIEFILE => $S[$who]['jar'], CURLOPT_TIMEOUT => 60]);
-    $body = (string)curl_exec($ch); $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE); curl_close($ch);
+    $t0 = microtime(true); $body = (string)curl_exec($ch); $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    $errno = curl_errno($ch); $err = curl_error($ch); $ctype = (string)curl_getinfo($ch, CURLINFO_CONTENT_TYPE); curl_close($ch);
+    HttpDiag::observe(HttpDiag::caseId((string)($GLOBALS['group'] ?? ''), __FILE__), $code, $ctype, $errno, $err, microtime(true) - $t0, $body, true);
     return ['code' => $code, 'body' => $body, 'json' => json_decode($body, true)];
 };
 $NSECRET = (string)$env['N8N_NORA_TASK_SECRET'];
