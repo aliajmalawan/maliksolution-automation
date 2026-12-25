@@ -1,0 +1,2828 @@
+{
+  "name": "Nora AI Workforce Tasks",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "awan-ai-tasks-nora-master",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Nora · Task · Task Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        3776,
+        4016
+      ],
+      "webhookId": "55cefe81-e161-474a-82a7-5f2d6c5f6208",
+      "id": "54114ca8-ec23-47ee-821e-55634bf193b7",
+      "notes": "Credential \"Nora Delivery Token\" (Header Auth, name X-Awan-Delivery-Token, value = N8N_NORA_DELIVERY_TOKEN of the Inbox .env). Path awan-ai-tasks-nora-master.",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Nora Delivery Token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Validates the Command Center event (contract_version 1). Nothing here contacts any system.\n// Nora AI Workforce Tasks (S2): Nora AI Master under her canonical identity or the legacy alias; slug and department must belong together.\nconst ALLOWED_REPORT_HOST = 'inbox.maliksolution.com';   // the callback credential is only ever sent to this host; change it if the Inbox domain changes\nconst NORA_IDENTITIES = [['nora-ai-master', 'AI Operations'], ['nora-ai-csr', 'Customer Support']];\n// D-S2-3 Nora-first: every new task reaches Nora first, whichever way it was routed. 'orchestrator', 'pending' and unknown methods are refused.\nconst ROUTING_METHODS = ['selected', 'department', 'keyword', 'manual'];\nconst isNoraIdentity = (slug, dept, decision) => NORA_IDENTITIES.some(([s, d]) => slug === s && (dept === d || (decision && dept === undefined)));\nconst h = $input.item.json.headers || {};\nconst b = $input.item.json.body || {};\nconst bad = (reason) => ({ json: { ok: false, reason } });\nif (b.contract_version !== 1) return bad('unsupported contract_version');\nif (!['ai.task.created', 'ai.task.decision'].includes(b.event_type)) return bad('unsupported event_type');\nconst eventId = String(h['x-awan-event-id'] || b.event_id || '');\nif (!/^[A-Za-z0-9._:-]{8,100}$/.test(eventId)) return bad('missing or invalid event id');\nif (b.event_id && String(b.event_id) !== eventId) return bad('event id mismatch');\nconst t = b.task || {};\nif (!/^[A-Za-z0-9._:-]{1,100}$/.test(String(t.external_id || ''))) return bad('missing or invalid task.external_id');\nconst out = { ok: true, event_id: eventId, event_type: b.event_type, external_id: String(t.external_id),\n  agent_slug: b.agent && b.agent.slug ? String(b.agent.slug) : null, agent_department: b.agent && b.agent.department ? String(b.agent.department) : null,\n  nora: !!(b.agent && isNoraIdentity(b.agent.slug, b.agent.department, b.event_type === 'ai.task.decision')),\n  decision: b.decision || null, title: String(t.title || ''), instruction: String(t.instruction || ''), run: t.run || 1 };\nif (b.event_type === 'ai.task.created') {\n  // Exact text match, no URL parser: https only, exact host, exact path. Credentials, ports, queries, fragments, encodings and whitespace all fail.\n  const reportUrl = b.report && b.report.url;\n  if (typeof reportUrl !== 'string' || !reportUrl) return bad('missing task report url');\n  if (reportUrl !== 'https://' + ALLOWED_REPORT_HOST + '/api/n8n/agent-task') return bad('report url is not the Inbox callback');\n  if (!out.instruction.trim()) return bad('empty instruction');\n  out.report_url = reportUrl;\n}\n// Only Nora AI Master (canonical nora-ai-master / AI Operations, or the legacy alias nora-ai-csr / Customer Support) is run here. Human Hira (hira-csr-agent),\n// every other employee, a task without an employee and any routing method outside ROUTING_METHODS are refused BEFORE anything is accepted, registered or run.\nif (!out.nora) return bad('unsupported agent: this workflow only runs Nora AI Master (nora-ai-master, legacy nora-ai-csr)');\nconst method = b.routing && typeof b.routing.method === 'string' ? b.routing.method : '';\nif (b.event_type === 'ai.task.created' && !ROUTING_METHODS.includes(method)) return bad('unsupported routing method');\nout.routing_method = method;\n// Planning hints from the Inbox (not signed, never trusted for authorization): whom / which department the administrator asked for.\nconst ra = b.routing && b.routing.requested_agent && typeof b.routing.requested_agent === 'object' ? b.routing.requested_agent : null;\nconst rd = b.routing && typeof b.routing.requested_department === 'string' ? b.routing.requested_department : '';\nconst hint = [ra && ra.slug ? 'Requested employee: ' + String(ra.name || ra.slug).slice(0, 80) + ' (' + String(ra.slug).slice(0, 60) + ')' : '', rd ? 'Requested department: ' + rd.slice(0, 80) : '', method ? 'Routing: ' + method : ''].filter(Boolean).join('. ');\nout.prompt_text = out.instruction + (hint ? '\\n\\n[Command Center routing hint] ' + hint + '.' : '');\nif (b.event_type === 'ai.task.decision') {\n  if (!['approved', 'changes', 'rejected'].includes(b.decision)) return bad('unsupported decision');\n  out.report_url = 'https://' + ALLOWED_REPORT_HOST + '/api/n8n/agent-task';\n  out.note = String(b.note || '').slice(0, 500);\n}\n// Text covered by the HMAC (checked in Verify HMAC). The Inbox builds exactly the same text; the free text is last so fields cannot shift.\nout.sig_ts = String(h['x-awan-timestamp'] || '');\nout.sig = String(h['x-awan-task-signature'] || '');\nout.sign_input = ['v1', out.sig_ts, eventId, b.event_type, out.external_id, b.agent.slug, (b.routing && b.routing.method) || '', b.decision || '', out.report_url, b.event_type === 'ai.task.created' ? out.instruction : String(b.note || '')].join('\\n');\nreturn { json: out };"
+      },
+      "name": "Nora · Task · Validate Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4016,
+        4016
+      ],
+      "id": "51e674e1-1820-4f8e-865e-e42c94dba65c"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Nora · Task · Event Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        4256,
+        4016
+      ],
+      "id": "fed860e6-78fa-435a-8ab1-be951a293b84"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ accepted: false, reason: $json.reason }) }}",
+        "options": {
+          "responseCode": "={{ $json.reason === 'signature check is not configured' ? 503 : 400 }}"
+        }
+      },
+      "name": "Nora · Task · Respond 400 Invalid",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        4496,
+        3824
+      ],
+      "id": "626e5893-91c4-490a-8b39-174db0c6e0ff"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Insert-then-read-back: the earliest live row of an event id owns it.\n// A row still 'registered' after 45 s belongs to a run that died before answering; it no longer blocks the Inbox retry (first retry comes after 60 s).\nconst ev = $('Nora · Task · Validate Event').first().json;\nconst rows = $input.all().map(i => i.json).filter(r => r && r.event_id === ev.event_id)\n  .filter(r => r.state !== 'registered' || Date.now() - Number(r.registered_at) < 45000)\n  .sort((a, b) => Number(a.id) - Number(b.id));\nconst duplicate = !(rows.length && String(rows[0].execution_id) === String($execution.id));\nreturn [{ json: { ...ev, duplicate } }];"
+      },
+      "name": "Nora · Task · Deduplicate Event ID",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4496,
+        4016
+      ],
+      "id": "87f95c69-e794-4d0d-89ba-295cb4bcea9d"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c2",
+              "leftValue": "={{ $json.duplicate }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Nora · Task · Duplicate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        4736,
+        4016
+      ],
+      "id": "8b503c74-63e8-40ad-892b-18efbffdef95"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ accepted: true, duplicate: true, event_id: $json.event_id }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "name": "Nora · Task · Respond 200 Duplicate",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        4976,
+        3824
+      ],
+      "id": "ee5ab161-0e28-431f-832d-f195d406ed65"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ accepted: true, event_id: $json.event_id }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "name": "Nora · Task · Respond 200 Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        4976,
+        4016
+      ],
+      "id": "14b90613-ab81-4194-839b-f0d399e4411e"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c3",
+              "leftValue": "={{ $('Nora · Task · Validate Event').first().json.event_type }}",
+              "rightValue": "ai.task.created",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Nora · Task · Is Task Created?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        5216,
+        4016
+      ],
+      "id": "71622a6f-d6c7-4af2-88a0-79f292570baa",
+      "executeOnce": true
+    },
+    {
+      "parameters": {},
+      "name": "Nora · Task · Decision Acknowledged",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        5456,
+        3824
+      ],
+      "id": "4e95dcff-1bbd-4321-847e-1a78aca4d683"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c4",
+              "leftValue": "={{ $('Nora · Task · Validate Event').first().json.nora }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Nora · Task · Validate Nora Agent and Department",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        6176,
+        4016
+      ],
+      "id": "922a0a38-1647-4f54-8aec-90ca49d8fce2"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.prompt || $('Nora · Task · Validate Event').first().json.prompt_text }}",
+        "options": {
+          "systemMessage": "You are Nora AI Master, the central AI Workforce Manager of Malik Solution. Every new Command Center task reaches you first; a routing hint may name the employee or department the staff member had in mind. Plan the work and complete it yourself: delegation to other AI employees is not available yet, so do not claim that anyone else worked on it. You are working on an internal Command Center task written by a staff member. Return the result as plain text for that staff member.\nYou cannot send messages to customers, change records or run actions: never say you did. Do not invent prices, policies, features, dates or commitments; say what information is missing instead. Never include passwords, tokens or keys."
+        }
+      },
+      "name": "Nora · Task · Nora AI",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        6416,
+        4016
+      ],
+      "id": "c2783913-3303-4780-865e-d427380568f4",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "id",
+          "value": "gpt-6-luna"
+        },
+        "builtInTools": {},
+        "options": {
+          "timeout": 60000,
+          "maxRetries": 0
+        }
+      },
+      "name": "Nora · Task · Nora Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        6416,
+        4256
+      ],
+      "id": "bbef3c54-cc5c-4544-842d-9041145192a1",
+      "notes": "Credential \"Nora OpenAI\" (the model provider key chosen by the owner).",
+      "credentials": {
+        "openAiApi": {
+          "id": "",
+          "name": "Nora OpenAI"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const o = $input.item.json;\nconst text = String(o.output ?? o.text ?? '').trim();\nconst ev = $('Nora · Task · Validate Event').first().json;\n// Approval is asked for only when the staff member asked for it in the task, and always again after requested changes.\nconst asked = /\\b(needs?|requires?) (my |admin |manager )?approval\\b|\\bapproval required\\b|\\bfor approval\\b/i.test(ev.instruction || '');\nconst needs_approval = o.approved !== true && (asked || ev.decision === 'changes');\n// The instruction is kept in the table only while a draft waits for approval.\nconst instruction = !needs_approval ? '' : (ev.event_type === 'ai.task.decision' ? $('Nora · Task · Plan Resume').first().json.instruction : ev.instruction);\nreturn { json: { output: text.slice(0, 20000), needs_approval, instruction } };"
+      },
+      "name": "Nora · Task · Prepare Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        6656,
+        4016
+      ],
+      "id": "f4ba94d9-e0b9-41a9-8d6a-b37df5a16bd5"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c6",
+              "leftValue": "={{ $json.output }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Nora · Task · Has Output?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        6896,
+        4016
+      ],
+      "id": "67768aa3-5ef5-42aa-8a69-d6aa2806f56c"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Short, safe reason (never include credentials or customer data).\nconst j = $input.item.json || {};\nlet reason = 'Nora AI could not complete the task';\nif (j.outcome === 'rejected') reason = 'The Inbox rejected the result (HTTP ' + j.code + ' ' + j.reason + ')';\nelse if (j.outcome === 'draft_missing') reason = 'The approved draft could not be found, so the task was not completed';\nelse if (j.error) {\n  const m = String(j.error.message || j.error).toLowerCase();\n  reason = 'Nora AI error: ' + (/timeout|timed out|etimedout/.test(m) ? 'timeout' : /429|rate limit|quota/.test(m) ? 'rate limit or quota' : /401|403|api key|authori[sz]ation|unauthori|credential/.test(m) ? 'model credential refused' : 'model call failed');\n}\nelse if ($('Nora · Task · Validate Event').first().json.nora === false) reason = 'This workflow only runs Nora AI Master (nora-ai-master, legacy nora-ai-csr); the task was routed to another employee';\nelse if (j.output === '') reason = 'Nora AI returned an empty result';\nreturn { json: { reason: reason.replace(/(bearer|token|secret|key)\\s*[:=]?\\s*\\S+/ig, '$1 [redacted]').slice(0, 400) } };"
+      },
+      "name": "Nora · Task · Failure Reason",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        6656,
+        4304
+      ],
+      "id": "0b47a8e4-2a6a-46cd-8ccb-740db03aaf7a"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Nora · Task · Validate Event').first().json.report_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Awan-Timestamp",
+              "value": "={{ $json.cb_ts }}"
+            },
+            {
+              "name": "X-Awan-Event-Id",
+              "value": "={{ $json.cb_event_id }}"
+            },
+            {
+              "name": "X-Awan-Callback-Signature",
+              "value": "={{ 'v1=' + $json.cb_hmac }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.cb_body) }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 20000
+        }
+      },
+      "name": "Nora · Task · Report Running",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        5456,
+        4016
+      ],
+      "id": "3461b952-b8c5-4673-8cc9-05931322a2f9",
+      "onError": "continueRegularOutput",
+      "notes": "Credential \"Nora Callback Secret\" (Header Auth, name X-Awan-Signature, value = N8N_NORA_TASK_SECRET). Never the shared WhatsApp Master / Hira credential.",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Nora Callback Secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Decides what one \"running\" callback result means. PHASE/MAX are the only differences between the three copies.\nconst PHASE = 'running', MAX = 2;\nconst r = $input.item.json || {};\nconst attempt = $runIndex + 1;\nconst code = Number(r.statusCode) || 0;            // 0 = no HTTP response (timeout, DNS, connection): result unknown\nlet body = r.body;\nif (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { body = {}; } }\nconst reason = String((body && body.reason) || '').replace(/[^a-z_]/gi, '').slice(0, 40);\nlet outcome;\nif (code >= 200 && code < 300) outcome = 'accepted';\nelse if (code === 0 || code === 408 || code === 425 || code === 429 || code >= 500) outcome = attempt < MAX ? 'retry' : 'uncertain';\nelse if (code === 409 && (reason === 'cancelled' || (reason === 'approval_pending' && PHASE === 'running'))) outcome = 'stop';\nelse if (code === 422 && PHASE === 'completed') outcome = 'rejected';   // the Inbox certainly did NOT store the result\nelse outcome = 'error';                                                  // permanent: never retried\nconst id = String($('Nora · Task · Validate Event').first().json.external_id);\nconst what = code === 0 ? 'no response' : 'HTTP ' + code + (reason ? ' ' + reason : '');\nconst hint = code === 401 || code === 403 ? ' - check the credential \"Nora Callback Secret\" (N8N_NORA_TASK_SECRET)' : '';\nconst after = outcome === 'uncertain' ? ' after ' + attempt + ' attempts; the Inbox may or may not have recorded it, so the task is NOT marked failed' : '';\nconst note = PHASE === 'running' ? ' Nora did not run.' : (PHASE === 'completed' ? \" Nora's answer is kept in this execution (node Prepare Result).\" : '');\nreturn { json: { outcome, code, reason, attempt, wait_seconds: [5, 15, 30, 60][$runIndex] || 60,\n  message: 'Nora task ' + id + ': \"' + PHASE + '\" callback not accepted (' + what + ')' + hint + after + '.' + note } };"
+      },
+      "name": "Nora · Task · Classify Running",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5696,
+        4016
+      ],
+      "id": "30073870-e7c5-4d92-864a-88b162b051f3"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s0",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "accepted",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "accepted"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s1",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "retry",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "retry"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s2",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "stop",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "stop"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "name": "Nora · Task · Approval Check (Running Result)",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        5936,
+        4016
+      ],
+      "id": "8b77acd4-cc07-438c-864a-eb876c44f339"
+    },
+    {
+      "parameters": {
+        "amount": "={{ $json.wait_seconds }}"
+      },
+      "name": "Nora · Task · Wait Before Running Retry",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        5696,
+        4224
+      ],
+      "webhookId": "c1c01a2d-5c66-4d70-8e03-987c7c9fe591",
+      "id": "c2c0a33d-2f37-4d64-8021-bcc157c468a4"
+    },
+    {
+      "parameters": {
+        "errorMessage": "={{ $json.message }}"
+      },
+      "name": "Nora · Task · Alert Running Not Accepted",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        6176,
+        4224
+      ],
+      "id": "3cf1711b-0432-4574-8cb1-b9e3f9e32bd0"
+    },
+    {
+      "parameters": {},
+      "name": "Nora · Task · Stopped (Approval Pending or Cancelled)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        6176,
+        3824
+      ],
+      "id": "38ecaecf-ede3-4122-864b-09a82c3f5890"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Nora · Task · Validate Event').first().json.report_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Awan-Timestamp",
+              "value": "={{ $json.cb_ts }}"
+            },
+            {
+              "name": "X-Awan-Event-Id",
+              "value": "={{ $json.cb_event_id }}"
+            },
+            {
+              "name": "X-Awan-Callback-Signature",
+              "value": "={{ 'v1=' + $json.cb_hmac }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.cb_body) }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 20000
+        }
+      },
+      "name": "Nora · Task · Report Completed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        7376,
+        4016
+      ],
+      "id": "d790d454-99f9-40d1-8eca-10f71faa3f16",
+      "executeOnce": true,
+      "onError": "continueRegularOutput",
+      "notes": "Credential \"Nora Callback Secret\" (Header Auth, name X-Awan-Signature, value = N8N_NORA_TASK_SECRET). Never the shared WhatsApp Master / Hira credential.",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Nora Callback Secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Decides what one \"completed\" callback result means. PHASE/MAX are the only differences between the three copies.\nconst PHASE = 'completed', MAX = 3;\nconst r = $input.item.json || {};\nconst attempt = $runIndex + 1;\nconst code = Number(r.statusCode) || 0;            // 0 = no HTTP response (timeout, DNS, connection): result unknown\nlet body = r.body;\nif (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { body = {}; } }\nconst reason = String((body && body.reason) || '').replace(/[^a-z_]/gi, '').slice(0, 40);\nlet outcome;\nif (code >= 200 && code < 300) outcome = 'accepted';\nelse if (code === 0 || code === 408 || code === 425 || code === 429 || code >= 500) outcome = attempt < MAX ? 'retry' : 'uncertain';\nelse if (code === 409 && (reason === 'cancelled' || (reason === 'approval_pending' && PHASE === 'running'))) outcome = 'stop';\nelse if (code === 422 && PHASE === 'completed') outcome = 'rejected';   // the Inbox certainly did NOT store the result\nelse outcome = 'error';                                                  // permanent: never retried\nconst id = String($('Nora · Task · Validate Event').first().json.external_id);\nconst what = code === 0 ? 'no response' : 'HTTP ' + code + (reason ? ' ' + reason : '');\nconst hint = code === 401 || code === 403 ? ' - check the credential \"Nora Callback Secret\" (N8N_NORA_TASK_SECRET)' : '';\nconst after = outcome === 'uncertain' ? ' after ' + attempt + ' attempts; the Inbox may or may not have recorded it, so the task is NOT marked failed' : '';\nconst note = PHASE === 'running' ? ' Nora did not run.' : (PHASE === 'completed' ? \" Nora's answer is kept in this execution (node Prepare Result).\" : '');\nreturn { json: { outcome, code, reason, attempt, wait_seconds: [5, 15, 30, 60][$runIndex] || 60,\n  message: 'Nora task ' + id + ': \"' + PHASE + '\" callback not accepted (' + what + ')' + hint + after + '.' + note } };"
+      },
+      "name": "Nora · Task · Classify Completed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        7616,
+        4016
+      ],
+      "id": "394bf795-9807-4ebe-859d-bac62345441b"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s0",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "accepted",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "accepted"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s1",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "retry",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "retry"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s2",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "stop",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "stop"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s3",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "rejected",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "rejected"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "name": "Nora · Task · Route Completed",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        7856,
+        4016
+      ],
+      "id": "49fd8572-1c9b-435c-8cdd-e8f643c6778a"
+    },
+    {
+      "parameters": {
+        "amount": "={{ $json.wait_seconds }}"
+      },
+      "name": "Nora · Task · Wait Before Completed Retry",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        7616,
+        4224
+      ],
+      "webhookId": "56a1af56-347c-4cb8-8643-8a5b72c8e58f",
+      "id": "e8100118-74c4-4942-84d2-f2e02cad4858"
+    },
+    {
+      "parameters": {
+        "errorMessage": "={{ $json.message }}"
+      },
+      "name": "Nora · Task · Alert Completed Not Accepted",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        8096,
+        4416
+      ],
+      "id": "1814a254-88b0-461b-82ff-73341a22aa27"
+    },
+    {
+      "parameters": {},
+      "name": "Nora · Task · Completed Accepted",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        8096,
+        4016
+      ],
+      "id": "95eaeab5-2160-40b1-86a9-75f01e81ad64"
+    },
+    {
+      "parameters": {},
+      "name": "Nora · Task · Stopped (Task Cancelled)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        8096,
+        4224
+      ],
+      "id": "e1c7a987-77eb-4014-8bf8-1d78b11faf33"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Nora · Task · Validate Event').first().json.report_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Awan-Timestamp",
+              "value": "={{ $json.cb_ts }}"
+            },
+            {
+              "name": "X-Awan-Event-Id",
+              "value": "={{ $json.cb_event_id }}"
+            },
+            {
+              "name": "X-Awan-Callback-Signature",
+              "value": "={{ 'v1=' + $json.cb_hmac }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.cb_body) }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 20000
+        }
+      },
+      "name": "Nora · Task · Report Failed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        7376,
+        4624
+      ],
+      "id": "8f19dae8-3fe5-487f-8e05-52fef6b7344a",
+      "onError": "continueRegularOutput",
+      "notes": "Credential \"Nora Callback Secret\" (Header Auth, name X-Awan-Signature, value = N8N_NORA_TASK_SECRET). Never the shared WhatsApp Master / Hira credential.",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Nora Callback Secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Decides what one \"failed\" callback result means. PHASE/MAX are the only differences between the three copies.\nconst PHASE = 'failed', MAX = 3;\nconst r = $input.item.json || {};\nconst attempt = $runIndex + 1;\nconst code = Number(r.statusCode) || 0;            // 0 = no HTTP response (timeout, DNS, connection): result unknown\nlet body = r.body;\nif (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { body = {}; } }\nconst reason = String((body && body.reason) || '').replace(/[^a-z_]/gi, '').slice(0, 40);\nlet outcome;\nif (code >= 200 && code < 300) outcome = 'accepted';\nelse if (code === 0 || code === 408 || code === 425 || code === 429 || code >= 500) outcome = attempt < MAX ? 'retry' : 'uncertain';\nelse if (code === 409 && (reason === 'cancelled' || (reason === 'approval_pending' && PHASE === 'running'))) outcome = 'stop';\nelse if (code === 422 && PHASE === 'completed') outcome = 'rejected';   // the Inbox certainly did NOT store the result\nelse outcome = 'error';                                                  // permanent: never retried\nconst id = String($('Nora · Task · Validate Event').first().json.external_id);\nconst what = code === 0 ? 'no response' : 'HTTP ' + code + (reason ? ' ' + reason : '');\nconst hint = code === 401 || code === 403 ? ' - check the credential \"Nora Callback Secret\" (N8N_NORA_TASK_SECRET)' : '';\nconst after = outcome === 'uncertain' ? ' after ' + attempt + ' attempts; the Inbox may or may not have recorded it, so the task is NOT marked failed' : '';\nconst note = PHASE === 'running' ? ' Nora did not run.' : (PHASE === 'completed' ? \" Nora's answer is kept in this execution (node Prepare Result).\" : '');\nreturn { json: { outcome, code, reason, attempt, wait_seconds: [5, 15, 30, 60][$runIndex] || 60,\n  message: 'Nora task ' + id + ': \"' + PHASE + '\" callback not accepted (' + what + ')' + hint + after + '.' + note } };"
+      },
+      "name": "Nora · Task · Classify Failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        7616,
+        4624
+      ],
+      "id": "fbe03727-d91a-4986-8dfb-7fd625162513"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s0",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "accepted",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "accepted"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s1",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "retry",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "retry"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "s2",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "stop",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "stop"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "name": "Nora · Task · Route Failed",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        7856,
+        4624
+      ],
+      "id": "a9e884ce-d527-4047-8c45-f080e0347683"
+    },
+    {
+      "parameters": {
+        "amount": "={{ $json.wait_seconds }}"
+      },
+      "name": "Nora · Task · Wait Before Failed Retry",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        7616,
+        4816
+      ],
+      "webhookId": "24663ebf-0d46-4bc9-890e-c13ecdbcebd1",
+      "id": "9cb64019-dfc9-464b-86ac-eac2fbe9fecd"
+    },
+    {
+      "parameters": {
+        "errorMessage": "={{ $json.message }}"
+      },
+      "name": "Nora · Task · Alert Failed Not Accepted",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        8336,
+        4816
+      ],
+      "id": "996ceb1e-4eb0-41fe-8e28-00eddf7648ec"
+    },
+    {
+      "parameters": {},
+      "name": "Nora · Task · Failure Recorded",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        8096,
+        4624
+      ],
+      "id": "647b939f-018b-4efb-89d6-63f5381768c8"
+    },
+    {
+      "parameters": {},
+      "name": "Nora · Task · Stopped (Nothing To Record)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        8096,
+        4816
+      ],
+      "id": "bb400c9e-6530-4e78-8e6d-e300c5d8f753"
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "REPLACE_WITH_NORA_WORKFORCE_TABLE_ID",
+          "cachedResultName": "nora_ai_workforce_task_events"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "event_id": "={{ $json.event_id }}",
+            "execution_id": "={{ $execution.id }}",
+            "external_id": "={{ $json.external_id }}",
+            "state": "registered",
+            "registered_at": "={{ String(Date.now()) }}",
+            "instruction": "",
+            "draft": "",
+            "agent_slug": "={{ $json.agent_slug }}",
+            "agent_department": "={{ $json.agent_department || '' }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "event_id",
+              "displayName": "event_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "execution_id",
+              "displayName": "execution_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "external_id",
+              "displayName": "external_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "state",
+              "displayName": "state",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "registered_at",
+              "displayName": "registered_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "instruction",
+              "displayName": "instruction",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "draft",
+              "displayName": "draft",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "agent_slug",
+              "displayName": "agent_slug",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "agent_department",
+              "displayName": "agent_department",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "e34f3e4a-2c46-428c-8ecd-7c7e06429277",
+      "name": "Nora · Task · Register Event",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        4256,
+        4224
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "REPLACE_WITH_NORA_WORKFORCE_TABLE_ID",
+          "cachedResultName": "nora_ai_workforce_task_events"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "event_id",
+              "keyValue": "={{ $('Nora · Task · Validate Event').first().json.event_id }}"
+            }
+          ]
+        },
+        "returnAll": true
+      },
+      "id": "e9563f03-5bfe-44c9-81c6-92f551418e59",
+      "name": "Nora · Task · Read Event Rows",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        4496,
+        4224
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "content": "## Nora AI Workforce Tasks\nSeparate workflow for Nora AI Master's Command Center tasks (built by scripts/build_nora_workforce.js from the reviewed staging export). It is not part of the WhatsApp Master workflow and shares no node, webhook, data table or credential with it.\n\n**Webhook:** POST /webhook/awan-ai-tasks-nora-master (Header Auth credential \"Nora Delivery Token\": X-Awan-Delivery-Token).\n**Accepts:** agent nora-ai-master (AI Operations) or the legacy alias nora-ai-csr (Customer Support); routing selected, department, keyword or manual; a valid X-Awan-Task-Signature (credential \"Nora Task HMAC\", HMAC-SHA256 hex) not older than 300 s.\n**Refused with HTTP 400:** Human Hira, any other employee, orchestrator/pending routing, wrong HMAC, old timestamp. Missing HMAC key: 503.\n**Callbacks:** https://inbox.maliksolution.com/api/n8n/agent-task with credential \"Nora Callback Secret\" (X-Awan-Signature) and X-Awan-Callback-Signature; the agent is the slug the Inbox sent.\n**State:** Data Table nora_ai_workforce_task_events (set its id in every Data Table node). Bottom row: recovery of tasks whose run was lost.\nImport inactive. Activate only after the staging test plan in docs/NORA_AI_TASKS.md §S2 has passed.",
+        "height": 2140,
+        "width": 5320,
+        "color": 4
+      },
+      "id": "fa9f10cb-3ae9-4452-8b18-301c178548ad",
+      "name": "AI EMPLOYEE TASK AUTOMATION",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        3520,
+        3600
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.sign_input }}",
+        "dataPropertyName": "hmac",
+        "encoding": "hex"
+      },
+      "name": "Nora · Task · Compute HMAC",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        4016,
+        4224
+      ],
+      "id": "bd3ad104-6116-4c15-82c5-cb66cd00a8bc",
+      "onError": "continueRegularOutput",
+      "notes": "Credential \"Nora Task HMAC\" (secret = N8N_AI_TASKS_HMAC_KEY). HMAC-SHA256, hex. Without it every request is refused (503).",
+      "credentials": {
+        "crypto": {
+          "id": "",
+          "name": "Nora Task HMAC"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Fail closed: no computed HMAC, a wrong one or an old timestamp refuses the request before anything is registered.\nconst ev = $('Nora · Task · Validate Event').first().json;\nconst bad = (reason) => [{ json: { ok: false, reason } }];\nif (ev.ok !== true) return [{ json: ev }];\nconst own = String($input.first().json.hmac || '');\nif (!/^[0-9a-f]{64}$/.test(own)) return bad('signature check is not configured');\nif (!/^[0-9]{10}$/.test(ev.sig_ts) || Math.abs(Date.now() / 1000 - Number(ev.sig_ts)) > 300) return bad('missing or expired timestamp');\nconst want = 'v1=' + own, got = ev.sig;\nlet diff = want.length ^ got.length;\nfor (let i = 0; i < want.length; i++) diff |= want.charCodeAt(i) ^ (got.charCodeAt(i) || 0);\nif (diff !== 0) return bad('invalid signature');\nconst { sig, sign_input, ...clean } = ev;\nreturn [{ json: clean }];"
+      },
+      "name": "Nora · Task · Verify HMAC",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4144,
+        4384
+      ],
+      "id": "731b0ce2-3745-433d-8f38-2ee573c01fc1"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "REPLACE_WITH_NORA_WORKFORCE_TABLE_ID",
+          "cachedResultName": "nora_ai_workforce_task_events"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "external_id",
+              "keyValue": "={{ $('Nora · Task · Validate Event').first().json.external_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "state": "accepted"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "state",
+              "displayName": "state",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "name": "Nora · Task · Mark Accepted",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        5104,
+        4224
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "id": "463dfdf4-6f8e-47c9-8f4f-0673d33b9fe2",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "REPLACE_WITH_NORA_WORKFORCE_TABLE_ID",
+          "cachedResultName": "nora_ai_workforce_task_events"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "external_id",
+              "keyValue": "={{ $('Nora · Task · Validate Event').first().json.external_id }}"
+            }
+          ]
+        },
+        "returnAll": true
+      },
+      "name": "Nora · Task · Load Task Rows",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        5696,
+        3696
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "id": "7271bfaf-3a91-4bc7-8d4e-57852ffaefd9",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Continues a task after a human decision. approved = send the stored draft; changes = Nora revises it; rejected = stop.\nconst ev = $('Nora · Task · Validate Event').first().json;\nconst rows = $input.all().map(i => i.json).filter(r => r && r.external_id === ev.external_id).sort((a, b) => Number(b.id) - Number(a.id));\nconst draft = (rows.find(r => r.draft) || {}).draft || '', instruction = (rows.find(r => r.instruction) || {}).instruction || '';\nif (ev.decision === 'rejected') return [{ json: { action: 'stop' } }];\nif (!draft || !instruction) return [{ json: { action: 'missing', outcome: 'draft_missing' } }];\nif (ev.decision === 'approved') return [{ json: { action: 'approved', output: draft, approved: true } }];\nreturn [{ json: { action: 'changes', instruction, prompt: instruction + '\\n\\nYour earlier draft:\\n' + draft + '\\n\\nChanges requested by the reviewer:\\n' + ev.note } }];"
+      },
+      "name": "Nora · Task · Plan Resume",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5936,
+        3696
+      ],
+      "id": "1c7e7496-68e4-43b5-8807-9b2bf5d6b663"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "approved",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "approved",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "approved"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "changes",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "changes",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "changes"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "stop",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "stop",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "stop"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "name": "Nora · Task · Route Decision",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        6416,
+        3696
+      ],
+      "id": "0315cfd9-04f7-441f-8fd8-f4a7d6d774b2"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "REPLACE_WITH_NORA_WORKFORCE_TABLE_ID",
+          "cachedResultName": "nora_ai_workforce_task_events"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "external_id",
+              "keyValue": "={{ $('Nora · Task · Validate Event').first().json.external_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "state": "={{ $json.needs_approval ? 'waiting' : 'accepted' }}",
+            "draft": "={{ $json.needs_approval ? $json.output : '' }}",
+            "instruction": "={{ $json.instruction }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "state",
+              "displayName": "state",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "instruction",
+              "displayName": "instruction",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "draft",
+              "displayName": "draft",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "name": "Nora · Task · Save Result State",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        7136,
+        4016
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "id": "27639a0e-65f3-419a-8bbd-5de1978a4ee3",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "REPLACE_WITH_NORA_WORKFORCE_TABLE_ID",
+          "cachedResultName": "nora_ai_workforce_task_events"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "external_id",
+              "keyValue": "={{ $('Nora · Task · Validate Event').first().json.external_id }}"
+            },
+            {
+              "keyName": "state",
+              "condition": "neq",
+              "keyValue": "={{ $('Nora · Task · Validate Event').first().json.decision === 'rejected' ? 'none' : 'waiting' }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "state": "finished",
+            "instruction": "",
+            "draft": ""
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "state",
+              "displayName": "state",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "instruction",
+              "displayName": "instruction",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "draft",
+              "displayName": "draft",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "name": "Nora · Task · Mark Finished",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        8576,
+        4016
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "id": "88712fdb-5c2f-4d64-8a40-300c88ffd485",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 2,
+              "triggerAtMinute": 17
+            }
+          ]
+        }
+      },
+      "name": "Nora · Task · Recovery Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        3776,
+        5344
+      ],
+      "id": "62de7c62-4e15-4394-8347-e11e0b39085d",
+      "notes": "Every 2 hours: reports a task whose run was lost as failed (only while the Inbox still shows it open)."
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "REPLACE_WITH_NORA_WORKFORCE_TABLE_ID",
+          "cachedResultName": "nora_ai_workforce_task_events"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "state",
+              "condition": "neq",
+              "keyValue": "finished"
+            }
+          ]
+        },
+        "returnAll": true
+      },
+      "name": "Nora · Task · Read Open Tasks",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        4016,
+        5344
+      ],
+      "executeOnce": true,
+      "id": "cb5987e3-f5fe-4ba3-8780-4f43a5444251"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Runs are cut off after 300 s, so a task still open after 15 minutes has lost its run. Only the newest row of each task counts.\nconst newest = new Map();\nfor (const r of $input.all().map(i => i.json)) if (r.external_id && (!newest.has(r.external_id) || Number(r.id) > Number(newest.get(r.external_id).id))) newest.set(r.external_id, r);\n// Contract v2 needs the event id of the run that is recovered. A task whose NEWEST row has no valid event id, or no Nora identity, cannot be signed: it is skipped here\n// (not recovered, not closed), so one bad row never stops the other tasks. The check comes after the newest-row selection and before the slice.\nconst ID = /^[A-Za-z0-9._:-]{8,100}$/;\nreturn [...newest.values()].filter(r => Date.now() - Number(r.registered_at) > 900000 && typeof r.event_id === 'string' && ID.test(r.event_id) && ['nora-ai-master', 'nora-ai-csr'].includes(r.agent_slug))\n  .slice(0, 50).map(r => ({ json: { external_id: r.external_id, state: r.state, run_event_id: r.event_id, agent_slug: r.agent_slug } }));"
+      },
+      "name": "Nora · Task · Find Stuck Tasks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4256,
+        5344
+      ],
+      "id": "e8c0616a-7bb0-445b-8b33-27b599edb870"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://inbox.maliksolution.com/api/n8n/agent-task",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ agent: $json.agent_slug, action: 'get', external_id: $json.external_id }) }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 20000
+        }
+      },
+      "name": "Nora · Task · Check Task Status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4496,
+        5344
+      ],
+      "id": "3af9a287-52de-4f98-8769-d6a24886042c",
+      "onError": "continueRegularOutput",
+      "notes": "Credential \"Nora Callback Secret\" (Header Auth, name X-Awan-Signature, value = N8N_NORA_TASK_SECRET). Never the shared WhatsApp Master / Hira credential.",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Nora Callback Secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Fails only a task the Inbox itself still shows as open. An unclear answer changes nothing and is checked again next time.\nconst r = $input.item.json || {}, t = $('Nora · Task · Find Stuck Tasks').item.json;\nconst code = Number(r.statusCode) || 0, b = r.body && typeof r.body === 'object' ? r.body : {};\nconst status = b.task && b.task.status;\n// Rows waiting for approval, or never accepted, are only closed (text removed) once the Inbox shows the task as ended.\nconst open = t.state === 'accepted' && ((code === 200 && ['queued', 'running'].includes(status)) || (code === 404 && b.error === 'Task not found'));\nconst ended = code === 200 && ['completed', 'failed', 'cancelled'].includes(status);\nreturn { json: { external_id: t.external_id, run_event_id: t.run_event_id, agent_slug: t.agent_slug, open, known: open || ended } };"
+      },
+      "name": "Nora · Task · Still Open",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4736,
+        5344
+      ],
+      "id": "cd71bf63-1e78-4e8e-8528-2962a8cc3f83"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "x",
+              "leftValue": "={{ $json.open }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Nora · Task · Is Stuck?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        4976,
+        5344
+      ],
+      "id": "63179249-b23f-42ac-8b85-fe57305cb14e"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://inbox.maliksolution.com/api/n8n/agent-task",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Awan-Timestamp",
+              "value": "={{ $json.cb_ts }}"
+            },
+            {
+              "name": "X-Awan-Callback-Signature",
+              "value": "={{ 'v2=' + $json.cb_hmac }}"
+            },
+            {
+              "name": "X-Awan-Callback-Version",
+              "value": "2"
+            },
+            {
+              "name": "X-Awan-Run-Event-Id",
+              "value": "={{ $json.cb_run_id }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.cb_body) }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 20000
+        }
+      },
+      "name": "Nora · Task · Report Stuck Failed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        5216,
+        5248
+      ],
+      "id": "08b11cf7-0ebb-4bbc-83f3-870d27a496b9",
+      "onError": "continueRegularOutput",
+      "notes": "Credential \"Nora Callback Secret\" (Header Auth, name X-Awan-Signature, value = N8N_NORA_TASK_SECRET). Never the shared WhatsApp Master / Hira credential.",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Nora Callback Secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// 2xx = recorded; 409 = the Inbox refused it as stale_run / cancelled / approval pending: the answer is known too, so the row is closed and the NEWER run is never touched.\nconst c = Number($input.item.json.statusCode) || 0;\nreturn { json: { external_id: $('Nora · Task · Still Open').item.json.external_id, known: (c >= 200 && c < 300) || c === 409 } };"
+      },
+      "name": "Nora · Task · Recovery Recorded",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5456,
+        5248
+      ],
+      "id": "0f6c8ed0-ed65-43a1-8bc7-0e08cd1a4eb5"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "x",
+              "leftValue": "={{ $json.known }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Nora · Task · Outcome Known?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        5696,
+        5344
+      ],
+      "id": "a48577a7-8fe6-4a86-8a73-5d0abbd9d623"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "REPLACE_WITH_NORA_WORKFORCE_TABLE_ID",
+          "cachedResultName": "nora_ai_workforce_task_events"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "external_id",
+              "keyValue": "={{ $json.external_id }}"
+            },
+            {
+              "keyName": "state",
+              "condition": "neq",
+              "keyValue": "finished"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "state": "finished",
+            "instruction": "",
+            "draft": ""
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "state",
+              "displayName": "state",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "instruction",
+              "displayName": "instruction",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "draft",
+              "displayName": "draft",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "name": "Nora · Task · Close Recovered Task",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        5936,
+        5344
+      ],
+      "id": "411c7161-5995-40d0-8b51-5557129ffd5d"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Running: no run id and no text.\n// The body that Report sends and the signed text are both built from the one object \"body\", so they cannot differ.\n// Text: 9 fields, same order as the Inbox (AiTaskSignature::callbackSigningString).\nconst e = $('Nora · Task · Validate Event').first().json;\nconst body = { agent: e.agent_slug, external_id: e.external_id, status: 'running' };\nconst ts = String(Math.floor(Date.now() / 1000)); // taken on every pass, so each retry gets a new time and signature\nconst fields = ['v1-callback', ts, e.event_id, body.agent, body.external_id, body.status, body.execution_id ?? '', body.workflow_id ?? '', ''];\nif (fields.some(f => typeof f !== 'string') || !body.external_id) throw new Error('Callback cannot be signed: a field is missing or not text');\nreturn [{ json: { cb_body: body, cb_ts: ts, cb_event_id: e.event_id, cb_sign_input: fields.join('\\n') } }];"
+      },
+      "name": "Nora · Task · Sign Callback — Running",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5216,
+        4224
+      ],
+      "id": "81d1711f-1792-4a52-8cd7-69eb32aa466a"
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.cb_sign_input }}",
+        "dataPropertyName": "cb_hmac",
+        "encoding": "hex"
+      },
+      "name": "Nora · Task · Compute Callback HMAC — Running",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        5456,
+        4224
+      ],
+      "id": "95095757-76b2-4ca0-82ce-5be982a779ec",
+      "notes": "Fails closed: On Error stays on Stop Workflow, so an unsigned callback is never sent.",
+      "credentials": {
+        "crypto": {
+          "id": "",
+          "name": "Nora Task HMAC"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Completed or needs_approval.\n// The body that Report sends and the signed text are both built from the one object \"body\", so they cannot differ.\n// Text: 9 fields, same order as the Inbox (AiTaskSignature::callbackSigningString).\nconst e = $('Nora · Task · Validate Event').first().json;\nconst r = $('Nora · Task · Prepare Result').first().json;\nconst body = { agent: e.agent_slug, external_id: e.external_id, status: r.needs_approval ? 'needs_approval' : 'completed', output: r.output, execution_id: String($execution.id), workflow_id: String($workflow.id) };\nconst ts = String(Math.floor(Date.now() / 1000)); // taken on every pass, so each retry gets a new time and signature\nconst fields = ['v1-callback', ts, e.event_id, body.agent, body.external_id, body.status, body.execution_id ?? '', body.workflow_id ?? '', body.output];\nif (!String(body.output || '').trim() || !body.execution_id) throw new Error('Completed is never reported without output and execution_id');\nif (fields.some(f => typeof f !== 'string') || !body.external_id) throw new Error('Callback cannot be signed: a field is missing or not text');\nreturn [{ json: { cb_body: body, cb_ts: ts, cb_event_id: e.event_id, cb_sign_input: fields.join('\\n') } }];"
+      },
+      "name": "Nora · Task · Sign Callback — Completed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        7168,
+        3824
+      ],
+      "id": "392675d8-5c9e-47f4-8634-44977249d348"
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.cb_sign_input }}",
+        "dataPropertyName": "cb_hmac",
+        "encoding": "hex"
+      },
+      "name": "Nora · Task · Compute Callback HMAC — Completed",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        7392,
+        3824
+      ],
+      "id": "95b22848-f1f5-4d88-8264-37d7fb0d741c",
+      "notes": "Fails closed: On Error stays on Stop Workflow, so an unsigned callback is never sent.",
+      "credentials": {
+        "crypto": {
+          "id": "",
+          "name": "Nora Task HMAC"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Failed.\n// The body that Report sends and the signed text are both built from the one object \"body\", so they cannot differ.\n// Text: 9 fields, same order as the Inbox (AiTaskSignature::callbackSigningString).\nconst e = $('Nora · Task · Validate Event').first().json;\nconst body = { agent: e.agent_slug, external_id: e.external_id, status: 'failed', error: $('Nora · Task · Failure Reason').first().json.reason, execution_id: String($execution.id), workflow_id: String($workflow.id) };\nconst ts = String(Math.floor(Date.now() / 1000)); // taken on every pass, so each retry gets a new time and signature\nconst fields = ['v1-callback', ts, e.event_id, body.agent, body.external_id, body.status, body.execution_id ?? '', body.workflow_id ?? '', body.error];\nif (fields.some(f => typeof f !== 'string') || !body.external_id) throw new Error('Callback cannot be signed: a field is missing or not text');\nreturn [{ json: { cb_body: body, cb_ts: ts, cb_event_id: e.event_id, cb_sign_input: fields.join('\\n') } }];"
+      },
+      "name": "Nora · Task · Sign Callback — Failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        7168,
+        4432
+      ],
+      "id": "337ac464-88c6-44e5-857a-b1013adb101e"
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.cb_sign_input }}",
+        "dataPropertyName": "cb_hmac",
+        "encoding": "hex"
+      },
+      "name": "Nora · Task · Compute Callback HMAC — Failed",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        7392,
+        4432
+      ],
+      "id": "2a5fc8d7-a5e3-467c-8a59-0ad3a5e1ce51",
+      "notes": "Fails closed: On Error stays on Stop Workflow, so an unsigned callback is never sent.",
+      "credentials": {
+        "crypto": {
+          "id": "",
+          "name": "Nora Task HMAC"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Recovery (callback contract v2): runs once for each stuck task and uses only that task. No event id and no execution/workflow ids, but it NAMES THE RUN it recovers\n// (run_event_id = event_id of the newest registry row of the task, passed on by Find Stuck Tasks and Still Open). The run id is the tenth signed field, so it cannot be changed\n// in transit; the Inbox answers 409 stale_run when it is not the task's current run. The agent is the slug the task was received with (registry). The body that Report sends\n// and the signed text are both built from the one object \"body\". Text: 10 fields, same order as the Inbox (AiTaskSignature::callbackSigningString, v2).\nconst runId = String($input.item.json.run_event_id || '');\nif (!/^[A-Za-z0-9._:-]{8,100}$/.test(runId)) throw new Error('Recovery cannot be signed: the run id of the task is missing or invalid');\nconst body = { agent: $input.item.json.agent_slug, external_id: $input.item.json.external_id, status: 'failed', error: 'The run stopped before finishing. Use Retry to run the task again.' };\nconst ts = String(Math.floor(Date.now() / 1000)); // taken on every pass, so each retry gets a new time and signature\nconst fields = ['v2-callback', ts, '', body.agent, body.external_id, body.status, body.execution_id ?? '', body.workflow_id ?? '', body.error, runId];\nif (fields.some(f => typeof f !== 'string') || !body.external_id) throw new Error('Callback cannot be signed: a field is missing or not text');\nreturn { json: { cb_body: body, cb_ts: ts, cb_run_id: runId, cb_sign_input: fields.join('\\n') } };"
+      },
+      "name": "Nora · Task · Sign Callback — Stuck Failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5056,
+        5056
+      ],
+      "id": "b64f6485-9221-49ee-8ce4-a39a839b278d"
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.cb_sign_input }}",
+        "dataPropertyName": "cb_hmac",
+        "encoding": "hex"
+      },
+      "name": "Nora · Task · Compute Callback HMAC — Stuck Failed",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        5280,
+        5056
+      ],
+      "id": "586e69a8-73e2-4d64-8533-daf020d38953",
+      "notes": "Fails closed: On Error stays on Stop Workflow, so an unsigned callback is never sent.",
+      "credentials": {
+        "crypto": {
+          "id": "",
+          "name": "Nora Task HMAC"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Nora · Task · Task Webhook": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Validate Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Validate Event": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Compute HMAC",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Event Valid?": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Register Event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Respond 400 Invalid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Deduplicate Event ID": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Duplicate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Duplicate?": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Respond 200 Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Respond 200 Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Respond 200 Accepted": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Mark Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Is Task Created?": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Sign Callback — Running",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Decision Acknowledged",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Validate Nora Agent and Department": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Nora AI",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Failure Reason",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Nora Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Nora · Task · Nora AI",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Nora AI": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Prepare Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Failure Reason",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Prepare Result": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Has Output?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Has Output?": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Save Result State",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Failure Reason",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Failure Reason": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Sign Callback — Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Report Running": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Classify Running",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Classify Running": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Approval Check (Running Result)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Approval Check (Running Result)": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Validate Nora Agent and Department",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Wait Before Running Retry",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Stopped (Approval Pending or Cancelled)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Alert Running Not Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Wait Before Running Retry": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Sign Callback — Running",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Report Completed": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Classify Completed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Classify Completed": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Route Completed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Route Completed": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Completed Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Wait Before Completed Retry",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Stopped (Task Cancelled)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Failure Reason",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Alert Completed Not Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Wait Before Completed Retry": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Sign Callback — Completed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Report Failed": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Classify Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Classify Failed": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Route Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Route Failed": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Failure Recorded",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Wait Before Failed Retry",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Stopped (Nothing To Record)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Alert Failed Not Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Wait Before Failed Retry": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Sign Callback — Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Register Event": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Read Event Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Read Event Rows": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Deduplicate Event ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Compute HMAC": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Verify HMAC",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Verify HMAC": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Event Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Mark Accepted": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Is Task Created?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Save Result State": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Sign Callback — Completed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Decision Acknowledged": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Load Task Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Load Task Rows": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Plan Resume",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Plan Resume": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Route Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Route Decision": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Prepare Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Nora AI",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Mark Finished",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Failure Reason",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Completed Accepted": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Mark Finished",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Failure Recorded": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Mark Finished",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Stopped (Task Cancelled)": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Mark Finished",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Stopped (Nothing To Record)": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Mark Finished",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Recovery Schedule": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Read Open Tasks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Read Open Tasks": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Find Stuck Tasks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Find Stuck Tasks": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Check Task Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Check Task Status": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Still Open",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Still Open": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Is Stuck?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Is Stuck?": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Sign Callback — Stuck Failed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nora · Task · Outcome Known?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Report Stuck Failed": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Recovery Recorded",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Recovery Recorded": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Outcome Known?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Outcome Known?": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Close Recovered Task",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Sign Callback — Running": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Compute Callback HMAC — Running",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Sign Callback — Completed": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Compute Callback HMAC — Completed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Sign Callback — Failed": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Compute Callback HMAC — Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Sign Callback — Stuck Failed": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Compute Callback HMAC — Stuck Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Compute Callback HMAC — Running": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Report Running",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Compute Callback HMAC — Completed": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Report Completed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Compute Callback HMAC — Failed": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Report Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nora · Task · Compute Callback HMAC — Stuck Failed": {
+      "main": [
+        [
+          {
+            "node": "Nora · Task · Report Stuck Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Karachi",
+    "executionTimeout": 300,
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "tags": []
+}

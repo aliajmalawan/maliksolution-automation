@@ -44,7 +44,8 @@ INSERT IGNORE INTO migrations (name) VALUES ('036_nora_ai_agent.php');
   2. `php bin/prod_nora_master_040.php --apply --plan=<token> --manifest=<same file>` — locks (advisory lock, the cron worker's lock, row locks), repeats every check, compares the token, renames, post-check.
   3. Rollback: `php bin/prod_nora_master_040.php --rollback` (dry-run, state R-1…R-4) then `--rollback --plan=<token>`. Refused unless Nora is paused and idle, routing is `direct` and Hira is unchanged. Run it before redeploying older application files.
 
-## 2. n8n workflow — `docs/n8n/nora_ai_task_orchestrator.json`
+## 2. n8n workflow — `docs/n8n/nora_ai_task_orchestrator.json` (SUPERSEDED by §2b; kept for history and `tests/nora_workflow.js`)
+Do not import this file any more: it has no task-HMAC check, uses the shared secret and only accepts `nora-ai-csr` with `routing.method='selected'`. Use §2b.
 Name **Malik Solution - Nora AI Task Orchestrator** (separate workflow, imported inactive). Import: n8n → Workflows → Import from file. It does NOT contain the Master, a WhatsApp trigger/node, `/api/n8n/reply`, `/api/n8n/action`.
 Flow: Task Webhook (POST `awan-ai-tasks-nora`, Header Auth `X-Awan-Delivery-Token`) → Validate Event → Event Valid? → Deduplicate Event ID → Duplicate? → Respond 200 → Is Task Created? → **Report Running → Approval Check (running result)** → Validate Nora Agent and Department → Nora AI → Prepare Result → Has Output? → **Report Completed**; AI errors, empty answers and a rejected result → Failure Reason → **Report Failed**.
 Before activating you must do (the file cannot contain them):
@@ -74,10 +75,52 @@ Each of the three reports is: HTTP node (never throws on a status; a network err
 
 Known limits: an `ai.task.decision` event is only acknowledged (it carries no instruction, so a paused task is not resumed). The app stores the latest `completed` callback. A task sent without an agent (orchestrator routing) is taken by the `running` report before the workflow sees it is not Nora's and reports it failed: always choose **Send to: Nora AI**, and do not use this webhook for other employees.
 
+## 2b. S2 — n8n workflow "Nora AI Workforce Tasks" — `docs/n8n/nora_ai_workforce_tasks.json`
+Owner decisions D-S2-1…3 (2026-12-25). Built by `node scripts/build_nora_workforce.js <STAGING_Nora_Task_Section_from_e98ab55a.json>` from the reviewed staging export (pinned SHA-256; `--check` compares the committed file with a fresh build). It is **not** built from, and never changes, the WhatsApp Master workflow; it shares no node, webhook, Data Table or credential with it or with Hira's workflow.
+
+**Nora-first (D-S2-1).** Once migration 040 has run (exactly one row `nora-ai-master`), every NEW Command Center task is given to Nora AI Master, whatever was asked for. The request is still validated as before (an explicit choice of Hira, a paused / planned / built-in employee or a locked department is refused). What was asked for becomes a hint: `requested_agent_id` (explicit or manual choice) and the routing reason; the delivery carries `routing.requested_agent` / `routing.requested_department` (not signed, never used for authorization). While Nora cannot take work (paused, planned, locked department) new tasks wait in **Pending assignment** and manual assignment is refused: no other employee receives them. Before 040 nothing changes. Tasks routed before are not touched. Delegation to other AI employees is **not** part of S2 (spec PR #3: `delegate` / `verify`); Nora completes the task herself.
+
+**Routing methods (D-S2-3).** Nora receives `selected` (an employee was chosen), `department` (department chosen or inferred, or nothing matched), `keyword` (a capability match or a tie between matches) or `manual` (Assign in Pending assignment). The workflow refuses every other method (`orchestrator`, `pending`, …) with 400.
+
+**Path (D-S2-2).** `POST /webhook/awan-ai-tasks-nora-master`. The Inbox refuses (`unsafe`, tasks wait, nothing is sent) the retired path `awan-ai-tasks-nora` for both webhooks and refuses `awan-ai-tasks-nora-master` as `N8N_AI_TASKS_WEBHOOK_URL`.
+
+**Identity.** Accepted pairs: `nora-ai-master` + `AI Operations` (after 040) and the legacy alias `nora-ai-csr` + `Customer Support` (before 040); a mixed pair, a case variant, Hira, any other employee or no employee → 400. Callbacks carry exactly the slug that was received (signed as sent); the Data Table stores slug and department per task, and recovery reports under the stored slug.
+
+**Security (three separate credentials, created by the owner in n8n; values never in files, chat or exports):**
+
+| n8n credential (name in the export) | Type | Used on | Value |
+|---|---|---|---|
+| `Nora Delivery Token` | Header Auth, name `X-Awan-Delivery-Token` | Task Webhook | `N8N_NORA_DELIVERY_TOKEN` |
+| `Nora Callback Secret` | Header Auth, name `X-Awan-Signature` | Report Running / Completed / Failed, Check Task Status, Report Stuck Failed | `N8N_NORA_TASK_SECRET` |
+| `Nora Task HMAC` | Crypto (HMAC-SHA256, hex) | Compute HMAC and the four Compute Callback HMAC nodes | `N8N_AI_TASKS_HMAC_KEY` |
+| `Nora OpenAI` | model provider | Nora Chat Model | the owner's model key |
+
+Never select `Header Auth account`, `Crypto account 2` or any other WhatsApp Master / Hira credential in this workflow. Inbound: wrong or missing token → 403; wrong HMAC, body changed after signing, timestamp older than 300 s → 400; no HMAC key → 503. Callbacks: `X-Awan-Signature` (Nora secret) + `X-Awan-Callback-Signature` (v1; recovery uses contract v2 with `X-Awan-Run-Event-Id`). `completed` is never sent without output and `execution_id` (the Inbox also refuses it with 422).
+
+**Reliability.** Same event id twice → 200 duplicate, Nora runs once (Data Table `nora_ai_workforce_task_events`; create it with the columns of *Register Event*, then set its id in every Data Table node). Callback 5xx / no answer → 3 attempts (5 s, 15 s), then an alert without marking the task failed; 401/403 → alert naming the credential; 409 cancelled → stop. The Inbox retries deliveries 6× (1 min … 1 h); any other 4xx fails the task visibly.
+
+**Data Table `nora_ai_workforce_task_events` (schema).** Create it new (do not reuse the staging table `nora_task_events_stage`: it lacks the last two columns) with exactly these 9 columns, **all of type String**:
+
+| Column | Holds |
+|---|---|
+| `event_id` | delivery event id (the Inbox's `X-Awan-Event-Id`) |
+| `execution_id` | n8n execution that registered the row |
+| `external_id` | task UUID |
+| `state` | `registered` → `accepted` → `waiting` (draft awaits approval) → `finished` |
+| `registered_at` | epoch milliseconds **as text** (`String(Date.now())`); the workflow compares it with `Number()`, so it must stay String, not Number or Date |
+| `instruction` | task text, kept only while a draft waits for approval, emptied when finished |
+| `draft` | Nora's draft while it waits for approval, emptied when finished |
+| `agent_slug` | `nora-ai-master` or the legacy `nora-ai-csr`; recovery only handles rows with one of these |
+| `agent_department` | department received with the task (audit only) |
+
+n8n adds `id`, `createdAt` and `updatedAt` itself; do not create them. **Do not create any unique constraint or index** (for example on `event_id`). Duplicate detection is done by the workflow: *Register Event* always inserts, *Read Event Rows* reads every row with that `event_id`, and *Deduplicate Event ID* lets the row with the **smallest system `id`** own the event (a row still `registered` after 45 s counts as a dead run). A unique constraint would make the second insert fail with an error instead of the clean `200 duplicate` answer. Finished rows stay in the table; delete old `finished` rows from time to time.
+
+**Import and go-live (owner):** import the file (it is inactive and has no workflow id, so it cannot overwrite an existing workflow) → create the Data Table and the four credentials → select them → review the system prompt in *Nora AI* → run the staging test plan (E1–E18 of `S2_NORA_N8N_IDENTITY_AUDIT.md`) against a staging Inbox → activate → set `N8N_NORA_TASKS_WEBHOOK_URL` to `https://<n8n-host>/webhook/awan-ai-tasks-nora-master`. Migration 040 only afterwards, with the guarded runner (§1a).
+
 ## 3. Environment variables (Inbox `.env`, owner only)
 | Variable | Value |
 |---|---|
-| `N8N_NORA_TASKS_WEBHOOK_URL` | `https://<your-n8n-host>/webhook/awan-ai-tasks-nora` — https, no credentials, not the Master webhook, not the same webhook as `N8N_AI_TASKS_WEBHOOK_URL` (both are refused if they are equal) |
+| `N8N_NORA_TASKS_WEBHOOK_URL` | `https://<your-n8n-host>/webhook/awan-ai-tasks-nora-master` (§2b) — https, no credentials, not the Master webhook, not the retired `awan-ai-tasks-nora`, not the same webhook as `N8N_AI_TASKS_WEBHOOK_URL` (all refused) |
 | `N8N_NORA_TASK_SECRET` | a new secret, 32+ characters, different from `N8N_WEBHOOK_SECRET` and `N8N_AI_TASKS_HMAC_KEY`. Create it yourself; never commit it |
 | `N8N_NORA_DELIVERY_TOKEN` | a new secret, 32+ characters, different from the three others. Header Auth value of Nora's webhook |
 | `N8N_AI_TASKS_HMAC_KEY` | unchanged |
@@ -115,9 +158,11 @@ The token only lets a request in; the *Verify HMAC* node must still reject it un
 1. Backups exist (DB export + the n8n backup zip). 2. Apply section 1. Check AI Employees shows Nora AI (active, Customer Support). 3. Import the workflow, finish its 3 settings, test the Nora node with pinned data inside n8n (the report nodes would write to production, so leave them disconnected/unexecuted in that test). 4. Review/cancel queued tasks. 5. Activate the workflow (the Webhook only; no WhatsApp trigger is in it). 6. Set `N8N_NORA_TASK_SECRET` and `N8N_NORA_DELIVERY_TOKEN`, then `N8N_NORA_TASKS_WEBHOOK_URL`. 7. Send ONE task: Send to **Nora AI**, text "Reply with the single word NORA_TEST_OK" → Queued → Running → Completed with result + n8n execution id. Do not use customer data.
 
 ## 5. Rollback
-1. Remove the `N8N_NORA_TASKS_WEBHOOK_URL` line (her tasks stay Queued again, nothing is sent). 2. Deactivate the n8n workflow. 3. `UPDATE ai_agents SET status='paused' WHERE slug='nora-ai-csr';` (or run the rollback SQL if it has no tasks). Master, Hira, `whatsapp-ai`, channel 44 and the Meta webhook are untouched throughout.
+1. Remove the `N8N_NORA_TASKS_WEBHOOK_URL` line (her tasks stay Queued again, nothing is sent). 2. Deactivate the n8n workflow. 3. `UPDATE ai_agents SET status='paused' WHERE slug IN ('nora-ai-master','nora-ai-csr');` — both slugs: after migration 040 the row is `nora-ai-master`, and the old `WHERE slug='nora-ai-csr'` would change nothing. Check with `SELECT id, slug, status FROM ai_agents WHERE slug IN ('nora-ai-master','nora-ai-csr');` (exactly one row, `paused`). With Nora-first active (after 040) new tasks then wait in Pending assignment; nothing is sent to anyone else. (Or run the rollback SQL if it has no tasks; to undo 040 itself use `bin/prod_nora_master_040.php --rollback`, §1a.) Master, Hira, `whatsapp-ai`, channel 44 and the Meta webhook are untouched throughout.
 
 ## 6. Local verification (throw-away DB, mock n8n; no real n8n/WhatsApp)
+- `php tests/nora_workforce_e2e.php` — S2: Nora-first routing, webhook paths, delivery and the whole loop through the simulated "Nora AI Workforce Tasks" workflow against a local Inbox (applies 040 in its throw-away DB only).
+- `node tests/nora_workforce_workflow.js [<staging export>]` — S2: static checks and n8n-side scenarios of `docs/n8n/nora_ai_workforce_tasks.json` (with the staging export: also compares it with a fresh build).
 - `php tests/ai_task_commands.php` — group "Nora AI" (application side).
 - `php tests/migration_check.php` — 036 creates Nora (active) and rolls back.
 - `node tests/nora_workflow.js` — simulation of the workflow's retry, failure and duplicate handling (not an n8n run).

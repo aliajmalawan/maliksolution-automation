@@ -23,6 +23,9 @@ final class AiTaskCommandService
     public const LIFECYCLE = ['draft', 'queued', 'running', 'awaiting_approval', 'completed', 'failed', 'cancelled'];
     private const MAX_INSTRUCTION = 3000;
     private const MAX_AUDIO = 10 * 1024 * 1024;
+    /** S2 (D-S2-2): the webhook path of the dedicated n8n workflow "Nora AI Workforce Tasks" (docs/n8n/nora_ai_workforce_tasks.json), and the retired one. */
+    public const NORA_PATH = 'awan-ai-tasks-nora-master';
+    public const NORA_RETIRED_PATH = 'awan-ai-tasks-nora';
     private const MAX_ATTEMPTS = 6;
     private const MAX_RETRIES = 5;
     private const BACKOFF = [60, 120, 300, 900, 1800, 3600];
@@ -55,6 +58,10 @@ final class AiTaskCommandService
         $main = N8nService::url();
         if (($main !== '' && rtrim($main, '/') === rtrim($u, '/')) || basename((string)($p['path'] ?? '')) === N8nService::MASTER_PATH)
             return ['unsafe', "$name must not be the Inbox → n8n (Master) webhook. Use a separate AI-task workflow."];
+        $leaf = strtolower(rtrim(rawurldecode((string)($p['path'] ?? '')), '/')); $leaf = substr($leaf, strrpos($leaf, '/') === false ? 0 : strrpos($leaf, '/') + 1);
+        if ($leaf === self::NORA_RETIRED_PATH)   // S2 (D-S2-2): the old Nora path lives in the WhatsApp Master workflow (disabled there) and is never used again
+            return ['unsafe', "$name must not use the retired path " . self::NORA_RETIRED_PATH . '. Nora AI Master uses the dedicated workflow "Nora AI Workforce Tasks" (' . self::NORA_PATH . ').'];
+        if (!$nora && $leaf === self::NORA_PATH) return ['unsafe', "$name must not be Nora AI Master's webhook (" . self::NORA_PATH . '): it belongs to N8N_NORA_TASKS_WEBHOOK_URL only.'];
         if (self::sameEndpoint(N8nService::aiTasksUrl(), self::noraWebhookUrl()))
             return ['unsafe', 'N8N_AI_TASKS_WEBHOOK_URL and N8N_NORA_TASKS_WEBHOOK_URL must be different webhooks: Nora AI does not share hers.'];
         if (strlen(N8nService::secret()) < 16) return ['missing', 'N8N_WEBHOOK_SECRET (16+ characters) is not set.'];
@@ -201,8 +208,50 @@ final class AiTaskCommandService
     }
 
     // ------------------------------------------------------------------ routing
-    /** @return array{agent:?array,department:?string,method:string,reason:string,requested_agent:?int,requested_department:?string} */
+    /**
+     * S2 (D-S2-1, Nora-first): once migration 040 has given Nora her canonical identity (exactly one row nora-ai-master), every NEW task goes to
+     * Nora AI Master first, whatever was asked for. The direct routing below still runs first and still validates the request exactly as before
+     * (an explicit choice of Hira, a paused / planned / built-in employee or a locked department is refused); its result becomes the method and
+     * the hint Nora receives (D-S2-3: selected | department | keyword | manual). Nobody bypasses Nora: while she cannot take work (paused, planned,
+     * locked department) the task waits in Pending assignment. Before 040 (legacy slug only) nothing changes. Tasks already routed are not touched.
+     * @return array{agent:?array,department:?string,method:string,reason:string,requested_agent:?int,requested_department:?string}
+     */
     public static function route(string $instruction, int $agentId = 0, string $department = ''): array
+    {
+        $direct = self::routeDirect($instruction, $agentId, $department);
+        $nora = self::noraFirst();
+        return $nora === null ? $direct : self::toNora($direct, $nora);
+    }
+
+    /** Nora-first is on when 040 has been applied: exactly one row with the canonical slug (the legacy alias alone does not count). */
+    public static function noraFirst(): ?array
+    {
+        $st = db()->prepare('SELECT id FROM ai_agents WHERE slug=?'); $st->execute([AiTaskCallbackAuth::NORA_SLUG]);
+        $ids = $st->fetchAll(\PDO::FETCH_COLUMN);
+        if (count($ids) !== 1) return null;
+        $a = AiAgentService::find((int)$ids[0]);
+        return $a !== null && strtolower((string)$a['slug']) === AiTaskCallbackAuth::NORA_SLUG ? $a : null;
+    }
+
+    /** Turns a direct route into the Nora-first route: same request, same validation, delivered to Nora with the direct result as a hint. */
+    private static function toNora(array $r, array $nora): array
+    {
+        $method = match ($r['method']) { 'selected' => 'selected', 'manual' => 'manual', 'keyword' => 'keyword', 'orchestrator' => ($r['basis'] ?? '') === 'keyword' ? 'keyword' : 'department', default => 'department' };
+        if (!empty($r['agent'])) $hint = self::isNora($r['agent']) ? 'Nora AI Master was chosen directly.' : 'Suggested employee: ' . $r['agent']['name'] . ' (' . $r['agent']['slug'] . ').';
+        else $hint = !empty($r['tied']) ? 'Suggested employees: ' . implode(', ', $r['tied']) . '.' : 'No specific employee matched.';
+        if (!empty($r['department'])) $hint .= ' Department: ' . $r['department'] . '.';
+        $why = 'Nora-first: every new AI Workforce task goes to Nora AI Master, who plans it. ' . $hint . ($r['reason'] !== '' ? ' Direct routing said: ' . $r['reason'] : '');
+        try { self::assertCanTakeWork($nora); }
+        catch (\InvalidArgumentException $e) {   // no bypass: the task waits for Nora
+            return ['agent' => null, 'department' => $r['department'] ?? null, 'method' => 'pending', 'requested_agent' => $r['requested_agent'] ?? null, 'requested_department' => $r['requested_department'] ?? null,
+                    'reason' => mb_substr('Nora-first: ' . $e->getMessage() . ' The task waits in Pending assignment until Nora AI Master can take work; no other employee receives it. ' . $hint, 0, 300)];
+        }
+        return ['agent' => $nora, 'department' => $nora['department'], 'method' => $method, 'reason' => mb_substr($why, 0, 300),
+                'requested_agent' => $r['requested_agent'] ?? null, 'requested_department' => $r['requested_department'] ?? null];
+    }
+
+    /** Direct routing (before Nora-first; still the whole rule set before migration 040). */
+    private static function routeDirect(string $instruction, int $agentId = 0, string $department = ''): array
     {
         $base = ['agent' => null, 'department' => null, 'method' => 'pending', 'reason' => '', 'requested_agent' => $agentId ?: null, 'requested_department' => $department !== '' ? mb_substr($department, 0, 80) : null];
         if ($agentId) {   // an explicit choice must be possible: refuse instead of silently choosing someone else
@@ -240,7 +289,7 @@ final class AiTaskCommandService
         $tied = $top && $top[0] >= $min ? array_values(array_filter($ranked, fn($r) => $r[0] === $top[0])) : [];
         if (count($tied) > 1) {   // several employees fit equally well: n8n chooses among exactly these, nobody else
             $depts = array_values(array_unique(array_map(fn($r) => $r[1]['department'], $tied)));
-            return ['method' => 'orchestrator', 'department' => count($depts) === 1 ? $depts[0] : $base['department'], 'tied' => array_map(fn($r) => $r[1]['slug'], $tied),
+            return ['method' => 'orchestrator', 'basis' => 'keyword', 'department' => count($depts) === 1 ? $depts[0] : $base['department'], 'tied' => array_map(fn($r) => $r[1]['slug'], $tied),
                 'reason' => count($tied) . ' employees match equally (' . implode(', ', array_map(fn($r) => $r[1]['name'], $tied)) . '); the orchestrator in n8n chooses between them.'] + $base;
         }
         if ($dept) {   // right department, several employees, none stands out by capability
@@ -464,6 +513,11 @@ final class AiTaskCommandService
             'report' => ['url' => url('/api/n8n/agent-task'), 'header' => 'X-Awan-Signature',
                 'how' => 'POST {agent: <slug>, external_id: <task.external_id>, status: running|needs_approval|completed|failed, output (required with completed), execution_id (required with completed), error (with failed)}'],
         ];
+        if (self::isNora($agent)) {   // S2 Nora-first: what the administrator asked for, as a planning hint (not signed; the signed fields are unchanged)
+            $req = !empty($row['requested_agent_id']) && (int)$row['requested_agent_id'] !== (int)$agent['id'] ? AiAgentService::find((int)$row['requested_agent_id']) : null;
+            $out['routing']['requested_agent'] = $req ? ['slug' => $req['slug'], 'name' => $req['name'], 'department' => $req['department']] : null;
+            $out['routing']['requested_department'] = ($row['requested_department'] ?? null) ?: null;
+        }
         if (!$agent) {   // orchestrator: only suitable employees, never the whole roster
             $pool = array_filter(self::candidates(), fn($a) => !self::isNora($a));   // this goes to the shared webhook; Nora's work only ever goes to her own
             if ($row['department']) $pool = array_values(array_filter($pool, fn($a) => $a['department'] === $row['department']));
@@ -824,8 +878,14 @@ final class AiTaskCommandService
         $a = AiAgentService::find($agentId);
         if (!$a) throw new \InvalidArgumentException('That AI employee does not exist.');
         self::assertCanTakeWork($a);
-        if (!self::applyRoute($id, ['agent' => $a, 'department' => $a['department'], 'method' => 'manual', 'reason' => 'Assigned by an administrator.'])) throw new \InvalidArgumentException('The task is no longer pending assignment.');
-        AuditService::log('ai.command_assign', 'ai_command', $id, 'assigned to ' . $a['slug']);
+        $route = ['agent' => $a, 'department' => $a['department'], 'method' => 'manual', 'reason' => 'Assigned by an administrator.', 'requested_agent' => (int)$a['id']];
+        if (($nora = self::noraFirst()) !== null) {   // S2 Nora-first: the chosen employee becomes the hint, Nora AI Master receives the task
+            $route = self::toNora($route, $nora);
+            if ($route['agent'] === null) throw new \InvalidArgumentException($route['reason']);
+            $route['manual_hint'] = (int)$a['id'];   // stored as requested_agent_id: Nora sees whom the administrator meant
+        }
+        if (!self::applyRoute($id, $route)) throw new \InvalidArgumentException('The task is no longer pending assignment.');
+        AuditService::log('ai.command_assign', 'ai_command', $id, 'assigned to ' . $route['agent']['slug'] . ((int)$route['agent']['id'] !== (int)$a['id'] ? ' (Nora-first; requested ' . $a['slug'] . ')' : ''));
         return self::get($id) ?? [];
     }
 
@@ -834,9 +894,9 @@ final class AiTaskCommandService
     {
         $ok = (bool)AgentRowLock::run(!empty($route['agent']) ? (int)$route['agent']['id'] : null, function (?array $locked) use ($id, $route) {
             if (!empty($route['agent'])) self::assertLockedCanTakeWork($locked);   // ARL re-check on the share-locked row
-            $u = db()->prepare("UPDATE ai_task_requests SET agent_id=?, department=?, routing_method=?, routing_reason=?, dispatch_status='pending', next_attempt_at=NOW(), updated_at=NOW()
+            $u = db()->prepare("UPDATE ai_task_requests SET agent_id=?, department=?, routing_method=?, routing_reason=?, requested_agent_id=COALESCE(?, requested_agent_id), dispatch_status='pending', next_attempt_at=NOW(), updated_at=NOW()
                                 WHERE id=? AND status='queued' AND dispatch_status='unrouted'");
-            $u->execute([$route['agent']['id'] ?? null, $route['department'] ?? null, $route['method'], $route['reason'], $id]);
+            $u->execute([$route['agent']['id'] ?? null, $route['department'] ?? null, $route['method'], $route['reason'], $route['manual_hint'] ?? null, $id]);
             if ($u->rowCount() !== 1) return false;
             if (!empty($route['agent'])) { $row = self::row($id); self::openTask($route['agent'], (string)$row['command_uuid'], (string)$row['instruction'], (string)$row['input_type']); }
             return true;
