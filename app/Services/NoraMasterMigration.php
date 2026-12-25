@@ -267,10 +267,27 @@ final class NoraMasterMigration
     /**
      * Entry point of database/migrations/040_nora_ai_master.php. Returns null when migrate.php may record 040 (renamed, or record-only recovery),
      * or "deferred: …" when a precondition is not met: then nothing was written and migrate.php does not record 040 (a fresh install has Nora active,
-     * so 040 waits until she is paused and idle and is then applied by migrate.php or the production runner).
+     * so 040 waits until she is paused and idle and is then applied by migrate.php in development, or by the production runner).
+     *
+     * R1 (production safety): migrate.php applies 040 only in an explicit development environment (APP_ENV in AUTO_APPLY_ENVS). Everywhere else —
+     * APP_ENV=production/prod/live, any other value, or APP_ENV not set at all (production .env files carry no APP_ENV, see bin/preflight.php) —
+     * 040 is always deferred before the database is touched, whatever Nora's status, and can only be applied with bin/prod_nora_master_040.php
+     * (manifest, plan token, P1–P9). Deferring 040 never stops migrate.php from running the other migrations.
      */
+    public const AUTO_APPLY_ENVS = ['testing', 'local', 'development', 'dev'];
+
+    /** True only when APP_ENV explicitly names a development environment; fail closed otherwise. */
+    public static function autoApplyAllowed(): bool
+    {
+        return in_array(strtolower(trim((string)env('APP_ENV', ''))), self::AUTO_APPLY_ENVS, true);
+    }
+
     public static function forMigrate(\PDO $pdo): ?string
     {
+        if (!self::autoApplyAllowed()) {
+            $e = trim((string)env('APP_ENV', ''));
+            return 'deferred: automatic 040 is disabled outside development (APP_ENV=' . ($e === '' ? 'not set' : $e) . ') — apply it only with bin/prod_nora_master_040.php (dry-run, then --apply --plan)';
+        }
         if (!self::lockRun($pdo)) return 'deferred: another 040 run holds the lock';
         try {
             $c = self::classify(self::observe($pdo));

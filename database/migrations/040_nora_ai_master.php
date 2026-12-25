@@ -10,7 +10,8 @@
  * When one is not met (e.g. Nora is active, or not idle) NOTHING is written and the function returns "deferred: …": database/migrate.php then
  * does not record 040, so it is attempted again on the next run.
  *
- * PRODUCTION: never through database/migrate.php — use bin/prod_nora_master_040.php (dry-run, --apply --plan, --rollback --plan).
+ * PRODUCTION: never through database/migrate.php — enforced: unless APP_ENV is explicitly testing/local/development/dev (APP_ENV unset counts
+ * as production), this file always returns "deferred" without touching the database, and the other migrations still run. Use bin/prod_nora_master_040.php (dry-run, --apply --plan, --rollback --plan).
  * Rollback: bin/prod_nora_master_040.php --rollback (reference SQL: database/rollback/040_nora_ai_master_down.sql).
  */
 return static function (PDO $pdo): ?string {

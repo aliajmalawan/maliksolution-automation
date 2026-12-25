@@ -309,6 +309,56 @@ $pdo->exec("INSERT INTO ai_agents (slug,name,role,department,platform,status,sor
 $before = $snap(); [$c, $o] = $runner(['--rollback']); t($c === 1 && str_contains($o, 'state: R-4') && $snap() === $before, 'R-4: both slugs present → refused, nothing written');
 $pdo->exec("DELETE FROM ai_agents WHERE slug='nora-ai-master' AND name='Second'");
 
+g('R1: migrate.php never applies 040 outside development (production = the runner only)');
+// Two temporary probe migrations around 040 (removed below and at shutdown) prove that deferring 040 never blocks or reorders the others.
+$probes = ["$root/database/migrations/039_zz_r1_probe_before.php" => 'r1_probe_before', "$root/database/migrations/041_zz_r1_probe_after.php" => 'r1_probe_after'];
+register_shutdown_function(function () use ($probes) { foreach ($probes as $f => $k) @unlink($f); });
+foreach ($probes as $f => $k) file_put_contents($f, "<?php\n// temporary probe written by tests/nora_master_transition.php (R1); deleted when the test ends\nreturn static function (PDO \$pdo) { \$pdo->exec(\"INSERT INTO settings (skey,svalue) VALUES ('$k','ran')\"); };\n");
+$resetProbes = function () use ($probes, $pdo) { foreach ($probes as $f => $k) { $pdo->exec("DELETE FROM settings WHERE skey='$k'"); $pdo->exec("DELETE FROM migrations WHERE name='" . basename($f) . "'"); } };
+$probesRan = fn() => (int)$one("SELECT COUNT(*) FROM settings WHERE skey IN ('r1_probe_before','r1_probe_after') AND svalue='ran'") === 2
+    && (int)$one("SELECT COUNT(*) FROM migrations WHERE name IN ('039_zz_r1_probe_before.php','041_zz_r1_probe_after.php')") === 2;
+$inOrder = fn(string $o, string $mid) => ($a = strpos($o, 'applied 039_zz_r1_probe_before.php')) !== false && ($b = strpos($o, $mid)) !== false && ($c = strpos($o, 'applied 041_zz_r1_probe_after.php')) !== false && $a < $b && $b < $c;
+t(M::classify(M::observe($pdo))['state'] === 'ready', 'Nora is paused and idle: 040 would be ready, so only the environment decides');
+$envCases = ['production', 'Production', 'PROD', ' live ', 'staging'];
+if (!is_file("$root/.env")) $envCases[] = '';   // APP_ENV not set at all (production .env files carry none); only checkable without a local .env
+foreach ($envCases as $ae) {
+    $label = $ae === '' ? 'APP_ENV not set' : "APP_ENV='$ae'";
+    $resetProbes(); $S = $snap();
+    [$c, $o] = $run([$php, 'database/migrate.php'], ['APP_ENV' => $ae]);
+    t($c === 0 && str_contains($o, 'defer   040_nora_ai_master.php') && str_contains($o, 'automatic 040 is disabled outside development') && !str_contains($o, 'applied 040_') && !preg_match('/error|exception/i', $o),
+        "$label: migrate.php defers 040 although Nora is paused and idle");
+    t($snap() === $S && $one("SELECT slug FROM ai_agents WHERE id=$NORA") === 'nora-ai-csr' && (int)$one("SELECT COUNT(*) FROM migrations WHERE name='040_nora_ai_master.php'") === 0, "$label: nothing of 040 written or recorded");
+    t($probesRan() && $inOrder($o, 'defer   040_nora_ai_master.php'), "$label: the migrations before and after 040 still ran, in order");
+}
+$prev = getenv('APP_ENV'); putenv('APP_ENV=production'); $S = $snap(); $r = M::forMigrate($pdo); putenv("APP_ENV=$prev");
+t(is_string($r) && str_starts_with($r, 'deferred') && $snap() === $S, 'forMigrate() itself returns "deferred" in production before touching the database');
+t(M::autoApplyAllowed() === true && M::AUTO_APPLY_ENVS === ['testing', 'local', 'development', 'dev'], 'autoApplyAllowed(): true only for the explicit development allow-list (APP_ENV=testing in this process)');
+// The dedicated runner keeps every guard and still works in production
+$PROD = ['APP_ENV' => 'production'];
+[$c, $o] = $runner([], $PROD); t($c === 1 && str_contains($o, 'no --manifest given'), 'runner (APP_ENV=production) dry-run without a manifest: BLOCKED');
+[$c, $o] = $runner(["--manifest=$good"], $PROD); preg_match('/plan token: ([0-9a-f]{64})/', $o, $m); $PT = $m[1] ?? '';
+t($c === 0 && $PT !== '' && str_contains($o, 'state: ready'), 'runner (APP_ENV=production) dry-run: ready, plan token printed, nothing written');
+[$c, $o] = $runner(['--apply', "--manifest=$good"], $PROD); t($c === 1 && str_contains($o, 'needs --plan'), 'runner (production) --apply without --plan → refused');
+[$c, $o] = $runner(['--apply', '--plan=' . str_repeat('d', 64), "--manifest=$good"], $PROD); t($c === 1 && str_contains($o, 'plan token differs') && $one("SELECT slug FROM ai_agents WHERE id=$NORA") === 'nora-ai-csr', 'runner (production) wrong plan token → refused, nothing written');
+[$c, $o] = $runner(['--apply', "--plan=$PT", "--manifest=$mod"], $PROD); t($c === 1 && str_contains($o, 'modified: app/Services/AgentRowLock.php'), 'runner (production) modified ARL file in the manifest → refused');
+$setStatus('active'); [$c, $o] = $runner(['--apply', "--plan=$PT", "--manifest=$good"], $PROD); $setStatus('paused');
+t($c === 1 && $one("SELECT slug FROM ai_agents WHERE id=$NORA") === 'nora-ai-csr', 'runner (production) Nora resumed after the dry-run → refused (P5 / token), nothing written');
+[$c, $o] = $runner(["--manifest=$good"], $PROD); preg_match('/plan token: ([0-9a-f]{64})/', $o, $m);
+[$c, $o] = $runner(['--apply', '--plan=' . ($m[1] ?? ''), "--manifest=$good"], $PROD);
+t($c === 0 && str_contains($o, '040 result: renamed') && str_contains($o, 'post-check: PASS') && $one("SELECT status FROM ai_agents WHERE id=$NORA") === 'paused', 'runner (production) with manifest + fresh plan token: 040 applied, Nora still paused');
+[, $o] = $run([$php, 'database/migrate.php'], $PROD); t(str_contains($o, 'skip    040_nora_ai_master.php'), 'after the runner, migrate.php (production) just skips 040');
+M::rollback($pdo);
+// Non-production keeps the approved design: an explicit development environment applies 040 once Nora is paused and idle
+$resetProbes(); [$c, $o] = $run([$php, 'database/migrate.php'], ['APP_ENV' => 'local']);
+t(str_contains($o, 'applied 040_nora_ai_master.php') && $one("SELECT slug FROM ai_agents WHERE id=$NORA") === 'nora-ai-master' && $one("SELECT status FROM ai_agents WHERE id=$NORA") === 'paused' && $probesRan() && $inOrder($o, 'applied 040_nora_ai_master.php'),
+    'APP_ENV=local: migrate.php applies 040 (paused, idle) between the other migrations');
+M::rollback($pdo); $setStatus('active'); $resetProbes(); $S = $snap();
+[$c, $o] = $run([$php, 'database/migrate.php'], ['APP_ENV' => 'local']);
+t(str_contains($o, 'defer   040_nora_ai_master.php') && str_contains($o, 'P5') && $snap() === $S && $probesRan(), 'APP_ENV=local with Nora active: 040 deferred by P5 (as approved), other migrations ran');
+$setStatus('paused');
+foreach ($probes as $f => $k) @unlink($f); $resetProbes();
+t(!glob("$root/database/migrations/*_r1_probe_*.php"), 'probe migrations removed');
+
 g('Record-only recovery (D1-A) and the local migrate.php path');
 M::apply($pdo, true); $pdo->exec("DELETE FROM migrations WHERE name='040_nora_ai_master.php'");
 [$c, $o] = $runner(["--manifest=$good"]); preg_match('/plan token: ([0-9a-f]{64})/', $o, $m);
