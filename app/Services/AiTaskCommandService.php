@@ -87,17 +87,30 @@ final class AiTaskCommandService
     private static function isNora(?array $agent): bool { return $agent !== null && AiTaskCallbackAuth::isNoraSlug((string)$agent['slug']); }
 
     /**
+     * S1: human employees that have an ai_agents row (Hira, the human CSR agent, whose CSR workflow reports through the AI Employees API). They are never
+     * given AI workforce tasks: not by automatic routing, not as an orchestrator candidate, not by explicit choice or manual assignment, and a task
+     * that was routed to one before this rule is never sent. Their own reports (handover / conversation work) are unaffected. Code-defined on purpose:
+     * no setting can turn a human into an AI task target.
+     */
+    public const HUMAN_AGENT_SLUGS = ['hira-csr-agent'];   // SENDABLE (SQL) uses [0]: extend it there too when adding a second human employee
+
+    public static function isHumanAgent(?array $agent): bool
+    {
+        return $agent !== null && in_array(strtolower(trim((string)($agent['slug'] ?? ''))), self::HUMAN_AGENT_SLUGS, true);
+    }
+
+    /**
      * SQL condition (r = ai_task_requests, a = its employee) for "may be sent now": the employee exists and is active (agent-row lock contract,
      * spec rev 6 D1-C: no dispatch for a paused, planned or deleted employee); Nora additionally only under her exact slug.
      * A task whose employee was deleted is never sent: nobody can tell any more whether it was Nora's, so it must not fall through to the shared webhook.
      * It is part of the claiming UPDATE itself, and dispatchOne() / notifyOne() re-check it on the agent row held with a shared lock (AgentRowLock).
      */
-    private const SENDABLE = "(r.id IS NOT NULL AND (r.agent_id IS NULL OR (a.id IS NOT NULL AND a.status = 'active' AND (a.slug NOT IN ('" . AiTaskCallbackAuth::NORA_SLUG . "','" . AiTaskCallbackAuth::NORA_LEGACY_SLUG . "') OR BINARY a.slug IN ('" . AiTaskCallbackAuth::NORA_SLUG . "','" . AiTaskCallbackAuth::NORA_LEGACY_SLUG . "')))))";
+    private const SENDABLE = "(r.id IS NOT NULL AND (r.agent_id IS NULL OR (a.id IS NOT NULL AND a.status = 'active' AND a.slug <> '" . self::HUMAN_AGENT_SLUGS[0] . "' AND (a.slug NOT IN ('" . AiTaskCallbackAuth::NORA_SLUG . "','" . AiTaskCallbackAuth::NORA_LEGACY_SLUG . "') OR BINARY a.slug IN ('" . AiTaskCallbackAuth::NORA_SLUG . "','" . AiTaskCallbackAuth::NORA_LEGACY_SLUG . "')))))";
 
     /** Agent-row lock re-check for sending (D1-C): the locked row still exists, is active and is the employee the task was read with. */
     private static function sendableLocked(?array $locked, ?array $agent): bool
     {
-        return $locked !== null && $agent !== null && (int)$locked['id'] === (int)$agent['id'] && $locked['status'] === 'active' && (string)$locked['slug'] === (string)$agent['slug'];
+        return $locked !== null && $agent !== null && (int)$locked['id'] === (int)$agent['id'] && $locked['status'] === 'active' && (string)$locked['slug'] === (string)$agent['slug'] && !self::isHumanAgent($locked);
     }
 
     /** Agent-row lock re-check for new work (D1-C): the same rules as routing, applied to the row held with a shared lock. */
@@ -280,7 +293,7 @@ final class AiTaskCommandService
         return ['agent' => null, 'department' => null, 'method' => 'draft', 'reason' => 'Not submitted yet.', 'requested_agent' => $aid ?: null, 'requested_department' => $d !== '' ? mb_substr($d, 0, 80) : null];
     }
 
-    /** Enabled, hand-assignable employees: not built-in automations, not planned / paused, department not locked. */
+    /** Enabled, hand-assignable AI employees: not human employees (S1), not built-in automations, not planned / paused, department not locked. */
     public static function candidates(): array
     {
         return array_values(array_filter(AiAgentService::agents(), function ($a) {
@@ -290,6 +303,7 @@ final class AiTaskCommandService
 
     private static function assertCanTakeWork(array $a): void
     {
+        if (self::isHumanAgent($a)) throw new \InvalidArgumentException($a['name'] . ' is a human employee: AI tasks are never assigned to human employees. Customer conversations go through the human CSR handover instead.');
         if (!empty($a['source'])) throw new \InvalidArgumentException($a['name'] . ' is a built-in automation and does not take manual tasks.');
         if ($a['status'] === 'planned') throw new \InvalidArgumentException($a['name'] . ' is still a planned role. Enable it first.');
         if ($a['status'] === 'paused') throw new \InvalidArgumentException($a['name'] . ' is paused.');

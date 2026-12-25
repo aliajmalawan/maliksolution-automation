@@ -1024,7 +1024,7 @@ t(count($d3) === 1 && $d3[0]['path'] === '/nora-tasks' && $p3['notify_status'] =
 $sa2 = $post('adm', ['instruction' => 'Isolation approval other', 'agent_id' => $SALES])['json']['command'] ?? []; $report(['agent' => 'fx-sales', 'external_id' => $sa2['uuid'], 'status' => 'needs_approval', 'output' => 'Draft']); $n8n('reset'); $decide('root', (int)$sa2['id'], 'approve', 'ok');
 t(array_column($log($sa2['uuid']), 'path') === ['/ai-tasks'], "another employee's decision still goes to the existing webhook");
 $pl = \App\Services\AiTaskCommandService::payload(['agent_id' => null, 'department' => 'Customer Support', 'requested_department' => null] + $cmdRow($s1)); $cand = array_column($pl['routing']['candidates'] ?? [], 'slug');
-t(!in_array('nora-ai-csr', $cand, true) && in_array('hira-csr-agent', $cand, true), 'an unassigned task on the shared webhook does not offer Nora to the orchestrator (Hira is still offered)');
+t(!in_array('nora-ai-csr', $cand, true) && !in_array('hira-csr-agent', $cand, true), 'an unassigned task on the shared webhook offers neither Nora nor Hira (a human employee, S1) to the orchestrator');
 
 g('A completed task is terminal for callbacks');
 $done = function (string $agent, string $uuid) use ($report) { $report(['agent' => $agent, 'external_id' => $uuid, 'status' => 'running']); return $report(['agent' => $agent, 'external_id' => $uuid, 'status' => 'completed', 'output' => 'Final answer', 'execution_id' => 'ex-1']); };
@@ -1149,7 +1149,7 @@ $st = fn(string $u) => $all('SELECT status,decision,output FROM ai_agent_tasks W
 $say = function (string $ag, string $u, string $status, array $x = []) use ($report) { $r = $report(['agent' => $ag, 'external_id' => $u, 'status' => $status] + ($status === 'completed' ? ['output' => 'Unapproved result', 'execution_id' => 'ex-9'] : ($status === 'needs_approval' ? ['output' => 'Draft'] : [])) + $x); return $r['code'] . (($r['json']['reason'] ?? '') !== '' ? ':' . $r['json']['reason'] : ''); };
 $press = fn(string $u, string $who = 'root') => $web($who, 'POST', '/ai-employees/command/retry', ['id' => $idOf($u)])['code'];
 $P = '409:approval_pending'; $n = 0;
-foreach (['nora-ai-csr', 'hira-csr-agent', 'sales-agent', 'fx-sales'] as $ag) {
+foreach (['nora-ai-csr', 'sales-agent', 'fx-sales'] as $ag) {   // not hira-csr-agent: a human employee never takes Command Center tasks (S1, tests/human_agent_exclusion.php)
     $new = function () use ($post, $aidOf, $ag, $say, &$n) { $u = (string)($post('adm', ['instruction' => 'M3 check ' . ++$n, 'agent_id' => $aidOf($ag)])['json']['command']['uuid'] ?? ''); $say($ag, $u, 'running'); return $u; };
     $ask = function () use ($new, $say, $ag) { $u = $new(); return $say($ag, $u, 'needs_approval') === '200' ? $u : ''; };
     $u = $ask(); $r = []; foreach (['queued', 'running', 'completed', 'cancelled'] as $s) $r[] = $say($ag, $u, $s);
